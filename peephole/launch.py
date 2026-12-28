@@ -11,20 +11,12 @@ import sys
 import tempfile
 import time
 
-def configured_items():
-    import re
-    path = Path.home() / ".config/bookscreen/items.json"
-    if not path.is_file():
-        raise SystemExit(f"Configure 1Password item IDs in {path} first")
-    items = json.loads(path.read_text())
-    if set(items) != {"corebook", "relaybook", "forgebook"} or not all(
-        isinstance(v, str) and re.fullmatch("[a-z2-7]{26}", v) for v in items.values()
-    ):
-        raise SystemExit("Expected one 1Password item ID per Book")
-    return items
+# The installer places the shared module beside the executable.
+if not Path(__file__).resolve().with_name("book_config.py").exists():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from book_config import BOOKS, ConfigError, configured_items
 
 
-ITEMS = configured_items()
 LOCAL = sp.check_output(["/bin/hostname", "-s"], text=True).strip()
 HOME = Path.home()
 BIN = HOME / ".local/share/peephole/peephole"
@@ -72,7 +64,7 @@ def route(target):
 
 
 def read_login(target):
-    item = ITEMS[target]
+    item = configured_items()[target]
     local = LOCAL in ("corebook", "relaybook")
     seed = os.getenv("PEEPHOLE_SEED") == "1"
     if local and (seed or os.getenv("PEEPHOLE_LOCAL_ONLY") == "1"):
@@ -99,8 +91,10 @@ def read_login(target):
     result.check_returncode()
     raw = result.stdout
     fields = {f["id"]: f.get("value") for f in json.loads(raw)["fields"]}
-    login = [fields[k] for k in ("username", "password")]
-    if local and os.getenv("PEEPHOLE_SEED") == "1":
+    login = [fields.get(k) for k in ("username", "password")]
+    if not all(isinstance(v, str) and v for v in login):
+        raise ValueError("Missing 1Password login fields")
+    if local and seed:
         keychain.save(item, login)
     return login
 
@@ -151,24 +145,52 @@ def exchange(pair, line, emit=True):
                 return
 
 
+def error_response(request, target, error):
+    if isinstance(error, ConfigError):
+        message = str(error)
+    elif isinstance(error, sp.CalledProcessError) and "item" in error.cmd:
+        message = "1Password lookup failed. Check op-agent and the Agents vault."
+    elif isinstance(error, sp.TimeoutExpired):
+        message = "Connection or login timed out."
+    else:
+        message = "Check the SSH route, local configuration and Screen Sharing login."
+    text = f"{target}: {message} Inspect a fresh screenshot before retrying input."
+    return {"jsonrpc": "2.0", "id": request["id"], "result": {
+        "isError": True, "content": [{"type": "text", "text": text}]}}
+
+
 def main(target):
-    if target not in ITEMS or LOCAL not in ITEMS:
+    if target not in BOOKS or LOCAL not in BOOKS:
         raise SystemExit("unknown Book")
     with contextlib.ExitStack() as stack:
         pair = stack.enter_context(server())
         handshake = []
         connected = False
         for line in sys.stdin.buffer:
-            method = json.loads(line).get("method")
+            request = json.loads(line)
+            method = request.get("method")
             if method in ("initialize", "notifications/initialized"):
                 handshake.append(line)
-            if method == "tools/call" and not connected:
+            if method != "tools/call":
+                exchange(pair, line)
+                continue
+            try:
+                if not connected:
+                    stack.close()
+                    pair = stack.enter_context(server(target))
+                    for message in handshake:
+                        exchange(pair, message, emit=False)
+                    connected = True
+                exchange(pair, line)
+            except (OSError, ValueError, RuntimeError, sp.SubprocessError, TypeError) as error:
+                # Restore discovery, but never resend an action whose outcome is unknown.
                 stack.close()
-                pair = stack.enter_context(server(target))
+                connected = False
+                if "id" in request:
+                    print(json.dumps(error_response(request, target, error)), flush=True)
+                pair = stack.enter_context(server())
                 for message in handshake:
                     exchange(pair, message, emit=False)
-                connected = True
-            exchange(pair, line)
 
 
 if __name__ == "__main__":

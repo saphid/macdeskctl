@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+/usr/bin/python3 ../book_config.py
 ./build
 dest="$HOME/.local/share/bookscreen"
 skill="$HOME/.agents/skills/bookscreen"
 mkdir -p "$dest" "$skill" "$HOME/.local/bin"
+install -m 600 ../book_config.py "$dest/"
 install -m 755 client bookscreen "$dest/"
 install -m 644 SKILL.md "$skill/"
 link="$HOME/.local/bin/bookscreen"

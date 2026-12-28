@@ -3,6 +3,7 @@ set -eu
 cd "$HOME/.local/share/peephole"
 export PEEPHOLE_SEED=1
 /usr/bin/python3 -c 'import launch, keychain
-for host in launch.ITEMS:
-    assert launch.read_login(host) == keychain.read(launch.ITEMS[host])
+for host, item in launch.configured_items().items():
+    if launch.read_login(host) != keychain.read(item):
+        raise SystemExit("Cache verification failed")
     print(host, "ready")'

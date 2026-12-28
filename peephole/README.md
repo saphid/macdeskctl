@@ -2,15 +2,15 @@
 
 Agents on each Mac can select any of the three shared desktops. See [the installed skill](SKILL.md) for usage and consent rules.
 
-Every Mac runs its own Peephole 0.1.0 executable. Forgebook and Corebook use the published arm64 release. Relaybook uses an Intel build of the same version. The launcher uses loopback for its own desktop and SSH directly to the target for a remote desktop. No other Book needs to be online.
+Every Mac runs its own Peephole 0.1.0 executable. Both architectures are built on Corebook from the pinned upstream tree in this repo. The launcher uses loopback for its own desktop and SSH directly to the target for a remote desktop. No other Book needs to be online.
 
 Local Forgebook sessions use Forgebook's op-agent. Corebook and Relaybook call their local op-agent. It tries the fleet service account in the login Keychain first, then uses lxso1 if the entry is absent or inaccessible. They can fall back to their local Keychains on network outages. A vault refusal fails the request. Forgebook SSH sessions also use lxso1. The service account token stays on its original host. An anonymous pipe supplies the selected Mac login to Peephole. The release may warn about /dev/fd file mode because macOS reports anonymous pipes as 0660. There is no named password file.
 
-The launcher handles MCP stdio discovery with a credential-free process. On the first tool call it starts the authenticated instance, replays initialization, and serializes requests for that session. Remote targets use a temporary loopback port forwarded through host-key-checked SSH. No launch agent, permanent listener or T3 secret is installed. A failed session should be reopened. Check the actual desktop before repeating input.
+The launcher handles MCP stdio discovery with a credential-free process. On the first tool call it starts the authenticated instance, replays initialization, and serializes requests for that session. Remote targets use a temporary loopback port forwarded through host-key-checked SSH. No launch agent, permanent listener or T3 secret is installed. A failed transport returns a tool error. The next request can reconnect without repeating the failed action. Check the actual desktop before repeating input.
 
 ## Reinstall from Forgebook
 
-1. Run `./install` on Forgebook to deploy all three hosts. Deployment uses Corebook to cross-compile the Intel release from the checksum-pinned crate if the binary is absent. The isolated toolchain is removed after compilation. Neither deployment host is a runtime intermediary.
+1. Run `./install` on Forgebook to deploy all three hosts. The installer validates all three local configurations first. Corebook runs upstream tests and compiles both architectures on a cache miss. Its cache key is the hash of a reproducible source archive. The isolated toolchain is removed after compilation. Neither deployment host is a runtime intermediary.
 2. Keep the existing T3 registrations. For a fresh environment set up one enabled non-eager MCP server per target with T3's `t3_mcp_server_update`. Use `peephole_TARGET` as its name, the absolute path of the source user's ~/.local/bin/peephole-book as command and TARGET as the only argument. No environment variables are required.
 3. Warn the user about sharing indicators. Run `python3 verify.py` on each source Mac to test discovery, screenshots, target names, Apple login and advertised input. To test just the routes independent of Forgebook, run `python3 verify.py corebook relaybook` on Corebook and Relaybook. No mouse or keyboard events are sent.
 

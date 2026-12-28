@@ -8,26 +8,18 @@ import socket
 import subprocess as sp
 import sys
 
-def configured_items():
-    import re
-    path = Path.home() / ".config/bookscreen/items.json"
-    if not path.is_file():
-        raise SystemExit(f"Configure 1Password item IDs in {path} first")
-    items = json.loads(path.read_text())
-    if set(items) != {"corebook", "relaybook", "forgebook"} or not all(
-        isinstance(v, str) and re.fullmatch("[a-z2-7]{26}", v) for v in items.values()
-    ):
-        raise SystemExit("Expected one 1Password item ID per Book")
-    return items
+# The installer places the shared module beside the executable.
+if not Path(__file__).resolve().with_name("book_config.py").exists():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from book_config import BOOKS, ConfigError, configured_items
 
 
-ITEMS = configured_items()
 KEYS = dict(tab=0xff09, enter=0xff0d, escape=0xff1b, backspace=0xff08,
             left=0xff51, up=0xff52, right=0xff53, down=0xff54, space=32)
 
 
 def credentials(host):
-    item = os.getenv("BOOKSCREEN_" + host.upper() + "_ITEM", ITEMS[host])
+    item = os.getenv("BOOKSCREEN_" + host.upper() + "_ITEM", configured_items()[host])
     vault = os.getenv("BOOKSCREEN_" + host.upper() + "_VAULT", "Agents")
     data = json.loads(sp.check_output(
         [Path.home()/".local/bin/op-agent", "item", "get", item, "--vault", vault,
@@ -70,7 +62,7 @@ def run(host, commands):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", choices=ITEMS)
+    parser.add_argument("host", choices=BOOKS)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", help="authenticate and read a frame")
     sub.add_parser("shot").add_argument("png", type=Path)
@@ -103,5 +95,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, sp.SubprocessError) as error:
+    except (ConfigError, OSError, sp.SubprocessError) as error:
         sys.exit(str(error))
