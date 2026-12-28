@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+[ "$(/bin/hostname -s)" = forgebook ]
+ssh_opts=(-oBatchMode=yes -oStrictHostKeyChecking=yes)
+if ! ssh "${ssh_opts[@]}" corebook 'test -x ~/.local/share/peephole/peephole-x86_64'; then
+  ssh "${ssh_opts[@]}" corebook 'set -e; mkdir -p ~/.local/share/peephole; cd ~/.local/share/peephole; bash -s' < build-intel
+fi
+./fetch
+staging=$(mktemp -d)
+trap 'rm -rf "$staging"' EXIT
+cp launch.py peephole-book SKILL.md keychain.py seed verify.py op-agent "$staging/"
+deploy='set -eu
+umask 077
+dest="$HOME/.local/share/peephole"
+mkdir -p "$HOME/.local/bin" "$HOME/.agents/skills/peephole" "$dest"
+tmp=$(mktemp -d)
+tar -xf - -C "$tmp"
+cd "$tmp"
+chmod 700 peephole
+./peephole -V | grep -Fx "peephole 0.1.0"
+install -m 700 peephole "$dest/peephole.new"
+mv "$dest/peephole.new" "$dest/peephole"
+if [ ! -e "$HOME/.local/bin/op-agent" ] && [ "$(/bin/hostname -s)" != forgebook ]; then
+  install -m 700 op-agent "$HOME/.local/bin/op-agent"
+fi
+install -m 700 seed "$dest/"
+install -m 600 verify.py keychain.py "$dest/"
+install -m 600 launch.py "$dest/launch.py"
+install -m 700 peephole-book "$HOME/.local/bin/peephole-book"
+install -m 600 SKILL.md "$HOME/.agents/skills/peephole/SKILL.md"
+rm peephole launch.py peephole-book SKILL.md keychain.py seed verify.py op-agent
+cd "$HOME"
+rmdir "$tmp"'
+for host in forgebook corebook relaybook; do
+  if [ "$host" = relaybook ]; then
+    ssh "${ssh_opts[@]}" corebook 'cat ~/.local/share/peephole/peephole-x86_64' > "$staging/peephole"
+  else
+    cp "$HOME/.local/share/peephole/peephole" "$staging/"
+  fi
+  archive() { COPYFILE_DISABLE=1 tar -C "$staging" -cf - peephole launch.py peephole-book SKILL.md keychain.py seed verify.py op-agent; }
+  if [ "$host" = forgebook ]; then
+    archive | sh -c "$deploy"
+  else
+    archive | ssh "${ssh_opts[@]}" "$host" "$deploy"
+  fi
+done

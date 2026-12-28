@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd "$HOME/.local/share/peephole"
+export PEEPHOLE_SEED=1
+/usr/bin/python3 -c 'import launch, keychain
+for host in launch.ITEMS:
+    assert launch.read_login(host) == keychain.read(launch.ITEMS[host])
+    print(host, "ready")'

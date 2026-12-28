@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Control a Book's shared console. Warn the user before input."""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess as sp
+import sys
+
+def configured_items():
+    import re
+    path = Path.home() / ".config/bookscreen/items.json"
+    if not path.is_file():
+        raise SystemExit(f"Configure 1Password item IDs in {path} first")
+    items = json.loads(path.read_text())
+    if set(items) != {"corebook", "relaybook", "forgebook"} or not all(
+        isinstance(v, str) and re.fullmatch("[a-z2-7]{26}", v) for v in items.values()
+    ):
+        raise SystemExit("Expected one 1Password item ID per Book")
+    return items
+
+
+ITEMS = configured_items()
+KEYS = dict(tab=0xff09, enter=0xff0d, escape=0xff1b, backspace=0xff08,
+            left=0xff51, up=0xff52, right=0xff53, down=0xff54, space=32)
+
+
+def credentials(host):
+    item = os.getenv("BOOKSCREEN_" + host.upper() + "_ITEM", ITEMS[host])
+    vault = os.getenv("BOOKSCREEN_" + host.upper() + "_VAULT", "Agents")
+    data = json.loads(sp.check_output(
+        [Path.home()/".local/bin/op-agent", "item", "get", item, "--vault", vault,
+         "--format", "json"], timeout=15))
+    fields = {f["id"]: f.get("value") for f in data["fields"]}
+    values = [fields.get(k) for k in ("username", "password")]
+    for value in values:
+        if not value or len(value.encode()) > 63 or any(c in value for c in "\r\n\0"):
+            sys.exit("Expected single-line macOS username and password under 64 bytes")
+    return ("\n".join(values)+"\n").encode()
+
+
+def run(host, commands):
+    if socket.gethostname().split(".")[0].lower() != "forgebook":
+        sys.exit("Run this install on Forgebook")
+    secret = credentials(host)
+    tunnel = None
+    if host == "forgebook":
+        sock = socket.create_connection(("127.0.0.1", 5900), 5)
+        sock.setblocking(True)
+    else:
+        sock, peer = socket.socketpair()
+        with peer:
+            tunnel = sp.Popen(["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                               "-W", "127.0.0.1:5900", host], stdin=peer, stdout=peer)
+    try:
+        fd = sock.fileno()
+        result = sp.run([Path(__file__).resolve().with_name("client"), str(fd)],
+                        pass_fds=(fd,), input=secret+commands, capture_output=True, timeout=25)
+        if result.returncode:
+            sys.exit(f"{host}: Screen Sharing failed. Check login, access and coordinates. "
+                     "Inspect the desktop before retrying input.")
+        return result.stdout.split(b"\n", 1)
+    finally:
+        sock.close()
+        if tunnel:
+            tunnel.terminate()
+            tunnel.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", choices=ITEMS)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="authenticate and read a frame")
+    sub.add_parser("shot").add_argument("png", type=Path)
+    click = sub.add_parser("click")
+    for axis in ("x", "y"):
+        click.add_argument(axis, type=int)
+    sub.add_parser("key").add_argument("key", choices=KEYS)
+    sub.add_parser("type", help="read one line of printable ASCII from stdin")
+    a = parser.parse_args()
+    commands = [a.action]
+    if a.action == "click":
+        if not all(0 <= n < 16384 for n in (a.x, a.y)):
+            parser.error("invalid coordinates")
+        commands += [a.x, a.y]
+    elif a.action == "key":
+        commands = ["keys", 1, KEYS[a.key]]
+    elif a.action == "type":
+        value = sys.stdin.readline(514).removesuffix("\n")
+        if not 1 <= len(value) <= 512 or not value.isascii() or not value.isprintable():
+            parser.error("expected 1–512 printable ASCII characters")
+        commands = ["keys", len(value), *map(ord, value)]
+    size, image = run(a.host, ("\n".join(map(str, commands))+"\n").encode())
+    if a.action == "shot":
+        with os.fdopen(os.open(a.png, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+            f.write(image)
+    w, h = map(int, size.split())
+    print(json.dumps(dict(host=a.host, action=a.action, width=w, height=h)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, sp.SubprocessError) as error:
+        sys.exit(str(error))

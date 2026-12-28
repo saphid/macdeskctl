@@ -1,0 +1,22 @@
+#!/bin/zsh -f
+# Use the fleet account locally when provisioned. Only missing or inaccessible
+# Keychain entries fall back to lxso1, never a refused 1Password operation.
+unsetopt xtrace verbose
+set -eu
+case "$(/bin/hostname -s)" in
+  corebook) op=/opt/homebrew/bin/op ;;
+  relaybook) op=/usr/local/bin/op ;;
+  *) exit 2 ;;
+esac
+unset OP_CONNECT_HOST OP_CONNECT_TOKEN OP_SERVICE_ACCOUNT_TOKEN
+if token="$(/usr/bin/security find-generic-password -s op-agent-sa -a op-agent -w 2>/dev/null)" && [[ -n "$token" ]]; then
+  export OP_SERVICE_ACCOUNT_TOKEN="$token"
+  unset token
+  exec "$op" "$@"
+fi
+unset token
+opts=(-T -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=5)
+if [[ $# == 0 || "${@[-1]}" != "-" ]]; then
+  opts+=(-n)
+fi
+exec /usr/bin/ssh "${opts[@]}" lxso1 /usr/local/bin/op-agent "${(q)@}"

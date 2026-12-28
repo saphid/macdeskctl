@@ -1,0 +1,179 @@
+"""Run Peephole on the calling Mac. Only open the credential and tunnel on tools/call."""
+import contextlib
+import keychain
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+def configured_items():
+    import re
+    path = Path.home() / ".config/bookscreen/items.json"
+    if not path.is_file():
+        raise SystemExit(f"Configure 1Password item IDs in {path} first")
+    items = json.loads(path.read_text())
+    if set(items) != {"corebook", "relaybook", "forgebook"} or not all(
+        isinstance(v, str) and re.fullmatch("[a-z2-7]{26}", v) for v in items.values()
+    ):
+        raise SystemExit("Expected one 1Password item ID per Book")
+    return items
+
+
+ITEMS = configured_items()
+LOCAL = sp.check_output(["/bin/hostname", "-s"], text=True).strip()
+HOME = Path.home()
+BIN = HOME / ".local/share/peephole/peephole"
+SSH = ["/usr/bin/ssh", "-nT", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+       "-oConnectTimeout=8", "-oExitOnForwardFailure=yes", "-oControlPersist=no"]
+
+
+@contextlib.contextmanager
+def child(*args, **kwargs):
+    proc = sp.Popen(*args, **kwargs)
+    try:
+        yield proc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+@contextlib.contextmanager
+def route(target):
+    if target == LOCAL:
+        yield 5900, None
+        return
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        control = directory + "/ssh"
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        forward = f"127.0.0.1:{port}:127.0.0.1:5900"
+        with child(SSH + ["-M", "-N", "-S", control, "-L", forward, target]) as tunnel:
+            for _ in range(120):
+                if tunnel.poll() is not None:
+                    raise RuntimeError("SSH forwarding failed")
+                if os.path.exists(control):
+                    sp.run(SSH + ["-S", control, "-O", "check", target],
+                           check=True, timeout=3, stderr=sp.DEVNULL)
+                    break
+                time.sleep(.08)
+            else:
+                raise TimeoutError("SSH tunnel not ready")
+            yield port, tunnel
+
+
+def read_login(target):
+    item = ITEMS[target]
+    local = LOCAL in ("corebook", "relaybook")
+    seed = os.getenv("PEEPHOLE_SEED") == "1"
+    if local and (seed or os.getenv("PEEPHOLE_LOCAL_ONLY") == "1"):
+        cached = keychain.read(item)
+        if cached:
+            return cached
+        if not seed:
+            raise RuntimeError("Local Keychain login unavailable")
+    agent = [HOME / ".local/bin/op-agent"]
+    if LOCAL == "forgebook" and "SSH_CONNECTION" in os.environ:
+        agent = SSH + ["lxso1", "/usr/local/bin/op-agent"]
+    result = sp.run([*agent, "item", "get", item, "--vault", "Agents",
+                     "--format", "json"], capture_output=True, timeout=20)
+    # A refused vault operation must never trigger a cached login.
+    if local and not seed and result.returncode == 255 and any(
+        reason in result.stderr for reason in
+        (b"Connection timed out", b"Operation timed out", b"No route to host",
+         b"Network is unreachable", b"Connection refused", b"Could not resolve hostname")
+    ):
+        cached = keychain.read(item)
+        if cached:
+            print("lxso1 unreachable, using cached Screen Sharing login", file=sys.stderr)
+            return cached
+    result.check_returncode()
+    raw = result.stdout
+    fields = {f["id"]: f.get("value") for f in json.loads(raw)["fields"]}
+    login = [fields[k] for k in ("username", "password")]
+    if local and os.getenv("PEEPHOLE_SEED") == "1":
+        keychain.save(item, login)
+    return login
+
+
+@contextlib.contextmanager
+def server(target=None):
+    with contextlib.ExitStack() as stack:
+        port, tunnel = stack.enter_context(route(target)) if target else (1, None)
+        args = [BIN, "--host", "127.0.0.1", "--port", str(port)]
+        env = {}
+        fds = ()
+        if target:
+            user, password = (v.encode() for v in read_login(target))
+            for value in (user, password):
+                if not 0 < len(value) < 64 or any(b in value for b in (0, 10, 13)):
+                    raise ValueError("Invalid Apple login field")
+            env["PEEPHOLE_USER"] = user.decode()
+            r, w = os.pipe()
+            with os.fdopen(w, "wb") as stream:
+                stream.write(password)
+            fds = (r,)
+            args += ["--password-file", f"/dev/fd/{r}"]
+        try:
+            proc = stack.enter_context(child(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE,
+                                              pass_fds=fds))
+        finally:
+            for fd in fds:
+                os.close(fd)
+        yield proc, tunnel
+
+
+def exchange(pair, line, emit=True):
+    proc, tunnel = pair
+    if tunnel and tunnel.poll() is not None:
+        raise RuntimeError("SSH connection closed")
+    request = json.loads(line)
+    proc.stdin.write(line)
+    proc.stdin.flush()
+    if "id" in request and "method" in request:
+        while True:
+            response = proc.stdout.readline()
+            if not response:
+                raise RuntimeError("Peephole exited")
+            if emit:
+                sys.stdout.buffer.write(response)
+                sys.stdout.buffer.flush()
+            if json.loads(response).get("id") == request["id"]:
+                return
+
+
+def main(target):
+    if target not in ITEMS or LOCAL not in ITEMS:
+        raise SystemExit("unknown Book")
+    with contextlib.ExitStack() as stack:
+        pair = stack.enter_context(server())
+        handshake = []
+        connected = False
+        for line in sys.stdin.buffer:
+            method = json.loads(line).get("method")
+            if method in ("initialize", "notifications/initialized"):
+                handshake.append(line)
+            if method == "tools/call" and not connected:
+                stack.close()
+                pair = stack.enter_context(server(target))
+                for message in handshake:
+                    exchange(pair, message, emit=False)
+                connected = True
+            exchange(pair, line)
+
+
+if __name__ == "__main__":
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    main(sys.argv[1])

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 1 ] || { echo "expected one Book name" >&2; exit 2; }
+case "$1" in
+  forgebook|corebook|relaybook) ;;
+  *) echo "unknown Book" >&2; exit 2 ;;
+esac
+exec /usr/bin/python3 "$HOME/.local/share/peephole/launch.py" "$1"

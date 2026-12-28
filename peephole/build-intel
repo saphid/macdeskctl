@@ -1,0 +1,19 @@
+#!/bin/bash
+# Cross-compile on an Apple Silicon Mac with Xcode's macOS SDK.
+set -euo pipefail
+out="$PWD/peephole-x86_64"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+export CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup" PATH="$tmp/cargo/bin:$PATH"
+curl -fsSLO https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init
+echo '217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8  rustup-init' | shasum -a 256 -c -
+chmod +x rustup-init
+./rustup-init -y --no-modify-path --profile minimal --default-toolchain nightly-2026-10-23 --target x86_64-apple-darwin
+curl -fsSLo src.crate https://static.crates.io/crates/peephole/peephole-0.1.0.crate
+echo '8c2a4db8ba62f0535a3464b140c96313ae8e2984118674a96dfe486965ab2dde  src.crate' | shasum -a 256 -c -
+tar -xzf src.crate
+cd peephole-0.1.0
+CARGO_PROFILE_RELEASE_STRIP=symbols cargo +nightly-2026-10-23 build --quiet --locked --release --target x86_64-apple-darwin
+install -m 700 target/x86_64-apple-darwin/release/peephole "$out"
+file "$out"

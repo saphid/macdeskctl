@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+./build
+dest="$HOME/.local/share/bookscreen"
+skill="$HOME/.agents/skills/bookscreen"
+mkdir -p "$dest" "$skill" "$HOME/.local/bin"
+install -m 755 client bookscreen "$dest/"
+install -m 644 SKILL.md "$skill/"
+link="$HOME/.local/bin/bookscreen"
+if [ ! -e "$link" ]; then
+    ln -s "$dest/bookscreen" "$link"
+elif [ "$(readlink "$link")" != "$dest/bookscreen" ]; then
+    echo "Existing $link left unchanged" >&2
+    exit 1
+fi

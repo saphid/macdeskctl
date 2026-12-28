@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.png
+*.jpg
+*.mov
+*.mp4
+*.log
+*.zip
+.env*
+items.json
+/peephole/peephole
+/peephole/peephole-x86_64

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+prefix=$(brew --prefix libvncserver)
+cc -Wall -Wextra -O2 -I"$prefix/include" client.c -L"$prefix/lib" -I"$(brew --prefix libpng)/include" -L"$(brew --prefix libpng)/lib" -lpng -lvncclient -o client
