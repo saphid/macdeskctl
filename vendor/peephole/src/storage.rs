@@ -12,7 +12,13 @@ pub(crate) enum Storage {
 
 impl Storage {
     pub(crate) fn new(len: usize) -> Self {
-        if len >= 1024 * 1024 && let Ok(map) = MmapMut::map_anon(len) {
+        Self::with_mapper(len, MmapMut::map_anon)
+    }
+
+    fn with_mapper(len: usize, map: impl FnOnce(usize) -> std::io::Result<MmapMut>) -> Self {
+        if len >= 1024 * 1024
+            && let Ok(map) = map(len)
+        {
             return Self::Mapped(map);
         }
         Self::Heap(vec![0; len])
@@ -69,3 +75,26 @@ impl PartialEq for Storage {
 }
 
 impl Eq for Storage {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_failure_falls_back_to_zeroed_storage_that_can_grow() {
+        let mut attempted = false;
+        let mut bytes = Storage::with_mapper(1024 * 1024, |_| {
+            attempted = true;
+            Err(std::io::ErrorKind::OutOfMemory.into())
+        });
+        assert!(attempted && matches!(bytes, Storage::Heap(_)));
+        assert_eq!(bytes.len(), 1024 * 1024);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        bytes[..6].copy_from_slice(b"abcdef");
+        assert_eq!(bytes.clone(), bytes);
+        bytes.ensure_space(3, 1024 * 1024);
+        assert!(bytes.len() >= 3 + 1024 * 1024);
+        assert_eq!(&bytes[..3], b"abc");
+        assert!(bytes[3..].iter().all(|&byte| byte == 0));
+    }
+}

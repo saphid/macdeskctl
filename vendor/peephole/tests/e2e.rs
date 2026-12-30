@@ -468,3 +468,56 @@ async fn e2e_partial_typing_fails_and_never_crosses_reconnect() {
     app.finish().await;
     timeout(WAIT, peer).await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_screenshots_at_idle_deadlines_match_the_serving_connection() {
+    use peephole::{
+        credentials::Credentials,
+        mcp::Peephole as Service,
+        session::{Idle, Session, SessionConfig},
+    };
+    use std::sync::Arc;
+
+    let server = VideoServer::start(32, 32).await;
+    let session = Arc::new(Session::spawn(SessionConfig {
+        host: "127.0.0.1".into(),
+        port: server.addr.port(),
+        credentials: Credentials::default(),
+        view_only: true,
+        idle: Idle {
+            pause: Duration::from_secs(10),
+            disconnect: Duration::from_millis(30),
+        },
+    }));
+    let (client, service) = tokio::io::duplex(65536);
+    let (service, client) = tokio::join!(Service::new(session, 32).serve(service), ().serve(client));
+    let service = service.unwrap();
+    let client = client.unwrap();
+    // Outside the video rectangle, the marker changes only on a full fetch.
+    let marker = Rect::new(31, 31, 1, 1);
+    let mut expected = [0; 3];
+    for i in 1..=40 {
+        let colour = [i, 255 - i, 42];
+        server.paint(marker, colour);
+        let before = server.connections();
+        match i % 4 {
+            0 => server.closed().await,
+            n => sleep(Duration::from_millis(28 + 2 * u64::from(n - 1))).await,
+        }
+        let result = timeout(WAIT, client.call_tool(CallToolRequestParams::new("screenshot").with_arguments(serde_json::Map::new())))
+            .await
+            .unwrap()
+            .unwrap();
+        let after = server.connections();
+        assert!(after == before || after == before + 1);
+        if after != before {
+            expected = colour;
+        }
+        let (w, h, rgb) = image(&result);
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(&rgb[rgb.len() - 3..], &expected, "call {i}, connection {after}");
+    }
+    assert!(server.connections() >= 11);
+    client.cancel().await.unwrap();
+    service.waiting().await.unwrap();
+}

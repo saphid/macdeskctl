@@ -99,7 +99,6 @@ impl Framebuffer {
     }
 
     /// Drop the image without leaving addressable bounds over an empty slice.
-    /// Idle can be observed twice, once at socket close and again before waiting.
     pub(crate) fn release_pixels(&mut self) {
         *self = Self {
             disconnected_size: Some(self.reported_size()),

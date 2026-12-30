@@ -93,6 +93,7 @@ def check_png(content, colour):
     raw = zlib.decompress(compressed)
     # All five PNG filters predict zero at the first pixel.
     assert len(raw) == (1568 * 3 + 1) * 1014 and raw[1:4] == colour, raw[:4]
+    return png
 
 
 def run(binary, listener, pool, frames, profile=False, exercise=False):
@@ -124,7 +125,7 @@ def run(binary, listener, pool, frames, profile=False, exercise=False):
             start = time.monotonic_ns()
             shot = call(4, "screenshot")
             elapsed = (time.monotonic_ns() - start) / 1e6
-            check_png(shot, SECOND)
+            png = check_png(shot, SECOND)
             assert call(5, "screen_info")[0]["text"] == info
             second.result(timeout=10)
             time.sleep(.1)
@@ -142,7 +143,7 @@ def run(binary, listener, pool, frames, profile=False, exercise=False):
                 p.kill()
                 raise
             assert code == 0
-        return before, active, idle, elapsed, after_shot
+        return (before, active, idle, elapsed, after_shot), png
 
 
 if __name__ == "__main__":
@@ -165,9 +166,13 @@ if __name__ == "__main__":
             print("delayed frame and failed reconnect passed")
         else:
             rows = [[], []]
-            for _ in range(1 if args.profile else 5):
+            reference = None
+            for _ in range(1 if args.profile else 10):
                 for i, binary in enumerate((args.before, args.after)):
-                    sample = run(binary, listener, pool, frames, args.profile)
+                    sample, png = run(binary, listener, pool, frames, args.profile)
+                    if reference is None:
+                        reference = png
+                    assert png == reference, "reconnected screenshot differs from baseline"
                     print(binary, *(round(v, 2) for v in sample), flush=True)
                     rows[i].append(sample)
             for side in rows:
