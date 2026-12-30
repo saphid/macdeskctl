@@ -1,0 +1,1 @@
+- **Mac desktop control** — Use the `bookscreen` skill and the `bookscreen` MCP server for remote Mac GUI work or ordinary visual controls missing from accessibility tools. Call `hosts` for profiles, then `screenshot` with the explicit target. The CLI shares the same session. Warn before input. Stop for human-only approvals. This replaces the separate Peephole target servers.

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Install a native release for the current user. Keep any prior launcher for rollback.
+set -eu
+cd "$(dirname "$0")"
+binary=${1:-target/release/bookscreen}
+"$binary" --version | grep '^bookscreen '
+dest="$HOME/.local/share/bookscreen"
+link="$HOME/.local/bin/bookscreen"
+skill="$HOME/.agents/skills/bookscreen"
+mkdir -p "$dest" "$HOME/.local/bin" "$skill"
+if [ -e "$link" ] && [ "$(readlink "$link" || true)" != "$dest/v1" ]; then
+    if [ ! -L "$link" ] || [ "$(readlink "$link")" != "$dest/bookscreen" ]; then
+        echo "Existing unmanaged bookscreen executable at $link" >&2
+        exit 1
+    fi
+    ln -sf "$dest/bookscreen" "$HOME/.local/bin/bookscreen-legacy"
+fi
+if [ "$binary" != "$dest/v1" ]; then
+    install -m 755 "$binary" "$dest/v1.tmp"
+    mv "$dest/v1.tmp" "$dest/v1"
+fi
+ln -sf "$dest/v1" "$link"
+install -m 644 SKILL.md "$skill/SKILL.md"
+"$link" --version

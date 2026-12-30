@@ -1,0 +1,323 @@
+pub mod config;
+mod ocr;
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+pub use peephole::credentials::Credentials;
+use peephole::{
+    framebuffer::Framebuffer,
+    mcp::Peephole,
+    screenshot::{DEFAULT_MAX_EDGE, Region, ScreenSpace, render},
+    session::{Idle, Session, SessionConfig},
+};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep};
+
+pub struct Mac {
+    client: Peephole,
+    session: Arc<Session>,
+}
+
+pub fn image(reply: &Value) -> Result<Vec<u8>> {
+    Ok(STANDARD.decode(
+        reply["content"][0]["data"]
+            .as_str()
+            .context("Missing PNG")?,
+    )?)
+}
+fn answer(text: impl Into<String>) -> Value {
+    json!({"content":[{"type":"text","text":text.into()}]})
+}
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("Missing {key}"))
+}
+fn checked_target<'a>(
+    hits: &'a [ocr::Hit],
+    old: &Framebuffer,
+    now: &Framebuffer,
+) -> Result<&'a ocr::Hit> {
+    ensure!(
+        hits.len() == 1,
+        "Found {} exact OCR lines. Need exactly one. Inspect a screenshot.",
+        hits.len()
+    );
+    let hit = &hits[0];
+    ensure!(
+        hit.confidence >= 0.5,
+        "Low OCR confidence; inspect a screenshot"
+    );
+    ensure!(
+        old.bounds() == now.bounds(),
+        "Display changed during recognition"
+    );
+    let space = ScreenSpace::new(old.width(), old.height(), DEFAULT_MAX_EDGE);
+    space.to_framebuffer(hit.x, hit.y)?;
+    let x = hit.x.saturating_sub(80);
+    let y = hit.y.saturating_sub(16);
+    let area = space.to_framebuffer_rect(&Region {
+        x,
+        y,
+        width: (space.width - x).min(160),
+        height: (space.height - y).min(32),
+    })?;
+    ensure!(
+        old.crop(&area)? == now.crop(&area)?,
+        "Target changed during recognition. Inspect a fresh screenshot"
+    );
+    Ok(hit)
+}
+
+impl Mac {
+    pub async fn connect(address: String, port: u16, credentials: Credentials) -> Result<Self> {
+        ensure!(
+            credentials.username.is_some() && credentials.password.is_some(),
+            "Mac account required"
+        );
+        let session = Arc::new(Session::spawn(SessionConfig {
+            host: address,
+            port,
+            credentials,
+            view_only: false,
+            idle: Idle::default(),
+        }));
+        session.ready(Duration::from_secs(40)).await?;
+        Ok(Self {
+            client: Peephole::new(session.clone(), DEFAULT_MAX_EDGE),
+            session,
+        })
+    }
+    pub async fn screenshot(&self) -> Result<Vec<u8>> {
+        let shot = self.client.screenshot_impl(Default::default()).await?;
+        let msg = serde_json::to_value(shot)?;
+        ensure!(
+            !msg["content"][1]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("may predate"),
+            "No fresh frame"
+        );
+        image(&msg)
+    }
+    async fn text(&self, action: &str, args: &Value) -> Result<Value> {
+        let query = if action == "text" {
+            String::new()
+        } else {
+            required(args, "text")?.trim().to_lowercase()
+        };
+        let deadline = Instant::now()
+            + Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000).min(60000));
+        loop {
+            self.session.ready(Duration::from_secs(15)).await?;
+            let bounds = self.session.framebuffer().bounds();
+            ensure!(
+                self.session.freshen(bounds, Duration::from_secs(5)).await?,
+                "Stale frame"
+            );
+            let fb = self.session.framebuffer().clone();
+            let space = ScreenSpace::new(fb.width(), fb.height(), DEFAULT_MAX_EDGE);
+            let (hits, original) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let shot = render(&fb, &space, None, DEFAULT_MAX_EDGE)?;
+                ensure!(!shot.black, "Blank frame. Check the display.");
+                Ok((ocr::recognize(&shot.png)?, fb))
+            })
+            .await??;
+            let matches: Vec<_> = hits
+                .into_iter()
+                .filter(|h| {
+                    if action == "click_text" {
+                        h.text.trim().to_lowercase() == query
+                    } else {
+                        h.text.to_lowercase().contains(&query)
+                    }
+                })
+                .collect();
+            match action {
+                "click_text" => {
+                    let h = checked_target(&matches, &original, &self.session.framebuffer())?;
+                    return Ok(serde_json::to_value(
+                        self.client
+                            .click_impl(peephole::mcp::ClickParams {
+                                x: h.x,
+                                y: h.y,
+                                button: None,
+                                count: None,
+                            })
+                            .await?,
+                    )?);
+                }
+                "wait_text" if matches.is_empty() => {}
+                "wait_gone" if !matches.is_empty() => {}
+                _ => return Ok(answer(serde_json::to_string(&matches)?)),
+            }
+            ensure!(Instant::now() < deadline, "Text condition timed out");
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+    pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
+        let client = &self.client;
+        if name == "scroll" && args["dx"].as_i64().unwrap_or_default() != 0 {
+            bail!(
+                "Horizontal scroll disabled on Mac targets because some servers interpret it as a click"
+            );
+        }
+        let result = match name {
+            "connect" | "screen_info" => {
+                self.session.ready(Duration::from_secs(16)).await?;
+                client.screen_info_impl().await
+            }
+            "screenshot" => {
+                client
+                    .screenshot_impl(serde_json::from_value(args)?)
+                    .await?
+            }
+            "wait_for_change" => client.wait_impl(serde_json::from_value(args)?).await?,
+            "move" => client.move_impl(serde_json::from_value(args)?).await?,
+            "click" => client.click_impl(serde_json::from_value(args)?).await?,
+            "drag" => client.drag_impl(serde_json::from_value(args)?).await?,
+            "scroll" => client.scroll_impl(serde_json::from_value(args)?).await?,
+            "key" => client.key_impl(serde_json::from_value(args)?).await?,
+            "type_text" => client.type_impl(serde_json::from_value(args)?).await?,
+            "key_down" | "key_up" => {
+                client
+                    .key_state(required(&args, "key")?, name == "key_down")
+                    .await?;
+                return Ok(answer(name));
+            }
+            "pointer" => {
+                let mask = serde_json::from_value(args["mask"].clone())?;
+                client
+                    .pointer_state(serde_json::from_value(args)?, mask)
+                    .await?;
+                return Ok(answer(name));
+            }
+            "text" | "find" | "wait_text" | "wait_gone" | "click_text" => {
+                return self.text(name, &args).await;
+            }
+            _ => bail!("Unknown action {name}"),
+        };
+        Ok(serde_json::to_value(result)?)
+    }
+}
+
+pub fn tools() -> Vec<Value> {
+    let mut tools: Vec<Value> = Peephole::tools()
+        .into_iter()
+        .map(|t| serde_json::to_value(t).unwrap())
+        .collect();
+    for (name, desc) in [
+        (
+            "connect",
+            "Connect to a saved Mac and report screen geometry",
+        ),
+        ("disconnect", "Close the shared connection to this Mac"),
+        (
+            "text",
+            "Read visible lines using local OCR. Coordinates match a default screenshot",
+        ),
+        ("find", "Find OCR lines containing text"),
+        (
+            "click_text",
+            "Click one unique exact OCR line for an ordinary control. Verify the result",
+        ),
+        ("wait_text", "Wait until text appears"),
+        ("wait_gone", "Wait until text disappears"),
+        (
+            "pointer",
+            "Move with button mask: 1 left, 2 middle, 4 right, 0 release",
+        ),
+        ("key_down", "Hold one key; pair with key_up"),
+        ("key_up", "Release a held key"),
+    ] {
+        let mut props = json!({});
+        let mut required = vec![];
+        for field in match name {
+            "find" | "click_text" | "wait_text" | "wait_gone" => vec!["text"],
+            "key_down" | "key_up" => vec!["key"],
+            "pointer" => vec!["x", "y", "mask"],
+            _ => vec![],
+        } {
+            props[field] = json!({"type":if name=="pointer"{"integer"}else{"string"}});
+            required.push(field);
+        }
+        if name.starts_with("wait_") {
+            props["timeout_ms"] = json!({"type":"integer","minimum":0,"maximum":60000});
+        }
+        tools.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required}}));
+    }
+    for t in &mut tools {
+        if t["name"] == "scroll" {
+            t["description"] = json!("Scroll vertically at x,y. Positive dy scrolls down.");
+            t["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("dx");
+        }
+        let schema = &mut t["inputSchema"];
+        schema["properties"]["host"] = json!({"type":"string","description":"Configured Mac profile or local. Confirm the target before input."});
+        if !schema["required"].is_array() {
+            schema["required"] = json!([]);
+        }
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("host"));
+    }
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_tool_requires_a_target() {
+        let list = tools();
+        assert!(list.len() >= 18);
+        for t in list {
+            assert!(
+                t["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("host"))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod targeting {
+    use super::*;
+    fn hit() -> ocr::Hit {
+        ocr::Hit {
+            text: "Example".into(),
+            x: 32,
+            y: 16,
+            confidence: 0.9,
+        }
+    }
+    #[test]
+    fn refuses_ambiguous_uncertain_or_changed_targets() {
+        let fb = Framebuffer::new(64, 32);
+        assert!(checked_target(&[hit()], &fb, &fb).is_ok());
+        assert!(checked_target(&[hit(), hit()], &fb, &fb).is_err());
+        assert!(checked_target(&[], &fb, &fb).is_err());
+        assert!(
+            checked_target(
+                &[ocr::Hit {
+                    confidence: 0.1,
+                    ..hit()
+                }],
+                &fb,
+                &fb
+            )
+            .is_err()
+        );
+        assert!(checked_target(&[hit()], &fb, &Framebuffer::new(32, 64)).is_err());
+        let mut edited = fb.clone();
+        edited.fill(&edited.bounds(), [10, 20, 30]).unwrap();
+        assert!(checked_target(&[hit()], &fb, &edited).is_err());
+    }
+}

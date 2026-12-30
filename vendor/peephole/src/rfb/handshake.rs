@@ -105,6 +105,9 @@ pub struct Handshake {
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, credentials: &Credentials) -> Res<Handshake> {
     let mut greeting = [0u8; 12];
     stream.read_exact(&mut greeting).await.context("reading the server's RFB greeting")?;
+    if credentials.username.is_some() && &greeting != APPLE_GREETING {
+        return Err(AuthError("expected Apple Screen Sharing".into()).into());
+    }
     let version = Version::negotiate(&greeting)?;
     stream.write_all(version.greeting()).await?;
 
@@ -151,6 +154,9 @@ async fn choose_security<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, vers
 fn pick_security(offered: &[u8], credentials: &Credentials) -> Res<u8> {
     let has_user = credentials.username.is_some();
     let has_password = credentials.password.is_some();
+    if has_user && !(has_password && offered.contains(&security::ARD)) {
+        return Err(AuthError("Apple account login required; refusing fallback".into()).into());
+    }
     let preference = [(security::ARD, has_user && has_password), (security::VNC, has_password), (security::NONE, true)];
     if let Some((chosen, _)) = preference.iter().find(|(t, usable)| *usable && offered.contains(t)) {
         return Ok(*chosen);
@@ -276,6 +282,7 @@ mod unit {
 
     #[test]
     fn prefers_apples_login_when_it_has_a_username() {
+        assert!(pick_security(&[1, 2], &creds(Some("u"), Some("p"))).is_err());
         assert_eq!(pick_security(&[2, 30], &creds(Some("u"), Some("p"))).unwrap(), 30);
         assert_eq!(pick_security(&[2, 30], &creds(None, Some("p"))).unwrap(), 2);
         assert_eq!(pick_security(&[1, 2], &creds(None, None)).unwrap(), 1);

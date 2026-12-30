@@ -247,6 +247,26 @@ impl Peephole {
 }
 
 impl Peephole {
+    /// Public schemas for Bookscreen's transport-neutral adapters.
+    pub fn tools() -> Vec<rmcp::model::Tool> {
+        Self::tool_router().list_all()
+    }
+
+    /// An explicit button-state transition in the same coordinate space as screenshot.
+    pub async fn pointer_state(&self, point: Point, mask: u8) -> Void {
+        ensure!(mask < 8, "invalid mouse button mask");
+        let (input, [(x, y)]) = self.targets([point]).await?;
+        input.pointer(x, y, mask).await
+    }
+
+    /// Send one key edge without expanding it into a key combination.
+    pub async fn key_state(&self, name: &str, down: bool) -> Void {
+        let strokes = Combo::parse(name)?.strokes();
+        ensure!(strokes.len() == 2, "expected a single key");
+        let (input, []) = self.targets([]).await?;
+        input.key(strokes[0].0, down).await
+    }
+
     fn space(&self, fb: &Framebuffer) -> ScreenSpace {
         ScreenSpace::new(fb.width(), fb.height(), self.max_edge)
     }
@@ -264,7 +284,7 @@ impl Peephole {
         Ok((input.gesture(), mapped))
     }
 
-    async fn screenshot_impl(&self, params: ScreenshotParams) -> Res<CallToolResult> {
+    pub async fn screenshot_impl(&self, params: ScreenshotParams) -> Res<CallToolResult> {
         self.session.ready(READY_WAIT).await?;
         let max_edge = params.max_edge.unwrap_or(self.max_edge);
         ensure!(MAX_EDGE_RANGE.contains(&max_edge), "max_edge must be between {} and {}", MAX_EDGE_RANGE.start(), MAX_EDGE_RANGE.end());
@@ -292,7 +312,7 @@ impl Peephole {
         Ok(CallToolResult::success(vec![ContentBlock::image(BASE64.encode(&shot.png), "image/png"), ContentBlock::text(text)]))
     }
 
-    async fn screen_info_impl(&self) -> CallToolResult {
+    pub async fn screen_info_impl(&self) -> CallToolResult {
         // Connects an idle session. When that fails, the state below says why.
         let _ = self.session.ready(READY_WAIT).await;
         let state = self.session.state();
@@ -312,7 +332,7 @@ impl Peephole {
         done(lines.join("\n"))
     }
 
-    async fn wait_impl(&self, params: WaitParams) -> Res<CallToolResult> {
+    pub async fn wait_impl(&self, params: WaitParams) -> Res<CallToolResult> {
         self.session.ready(READY_WAIT).await?;
         let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
         let area = {
@@ -332,7 +352,7 @@ impl Peephole {
         }))
     }
 
-    async fn click_impl(&self, params: ClickParams) -> Res<CallToolResult> {
+    pub async fn click_impl(&self, params: ClickParams) -> Res<CallToolResult> {
         let count = params.count.unwrap_or(1);
         ensure!((1..=3).contains(&count), "count must be 1, 2 or 3");
         let button = params.button.unwrap_or_default();
@@ -349,13 +369,13 @@ impl Peephole {
         Ok(done(format!("clicked {button:?} x{count} at ({}, {})", params.x, params.y).to_lowercase()))
     }
 
-    async fn move_impl(&self, params: Point) -> Res<CallToolResult> {
+    pub async fn move_impl(&self, params: Point) -> Res<CallToolResult> {
         let (input, [(x, y)]) = self.targets([params]).await?;
         input.pointer(x, y, 0).await?;
         Ok(done(format!("moved to ({}, {})", params.x, params.y)))
     }
 
-    async fn drag_impl(&self, params: DragParams) -> Res<CallToolResult> {
+    pub async fn drag_impl(&self, params: DragParams) -> Res<CallToolResult> {
         let mask = params.button.unwrap_or_default().mask();
         let (input, [from, to]) = self.targets([params.from, params.to]).await?;
         input.pointer(from.0, from.1, 0).await?;
@@ -369,7 +389,7 @@ impl Peephole {
         Ok(done(format!("dragged from ({}, {}) to ({}, {})", params.from.x, params.from.y, params.to.x, params.to.y)))
     }
 
-    async fn scroll_impl(&self, params: ScrollParams) -> Res<CallToolResult> {
+    pub async fn scroll_impl(&self, params: ScrollParams) -> Res<CallToolResult> {
         ensure!(params.dx != 0 || params.dy != 0, "nothing to scroll: set dx or dy");
         ensure!(
             params.dx.unsigned_abs() <= MAX_SCROLL && params.dy.unsigned_abs() <= MAX_SCROLL,
@@ -389,7 +409,7 @@ impl Peephole {
         Ok(done(format!("scrolled dx={} dy={} at ({}, {})", params.dx, params.dy, params.x, params.y)))
     }
 
-    async fn type_impl(&self, params: TypeTextParams) -> Res<CallToolResult> {
+    pub async fn type_impl(&self, params: TypeTextParams) -> Res<CallToolResult> {
         let chars = params.text.chars().count();
         ensure!(chars <= MAX_TEXT, "type at most {MAX_TEXT} characters at a time");
         // Parse everything before sending anything, so bad input never half-types.
@@ -402,7 +422,7 @@ impl Peephole {
         Ok(done(format!("typed {chars} characters")))
     }
 
-    async fn key_impl(&self, params: KeyParams) -> Res<CallToolResult> {
+    pub async fn key_impl(&self, params: KeyParams) -> Res<CallToolResult> {
         let combo = Combo::parse(&params.combo)?;
         let (input, []) = self.targets([]).await?;
         send_strokes(&input, &combo.strokes()).await?;

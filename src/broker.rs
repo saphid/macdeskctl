@@ -1,0 +1,295 @@
+// A per-user, per-target Unix socket keeps one connection warm across CLI and MCP calls.
+// No network listener. An idle worker exits on its own.
+use anyhow::{Context, Result, bail, ensure};
+use bookscreen::{Mac, config};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::{sleep, timeout},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+fn socket(name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 200
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c)),
+        "Invalid target"
+    );
+    let dir = config::home()?.join(".cache/bookscreen/run");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let meta = dir.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+        "Make {} private (0700)",
+        dir.display()
+    );
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    Ok(dir.join(format!("{:016x}.sock", hasher.finish())))
+}
+
+pub fn sessions() -> Result<Vec<String>> {
+    let mut names = vec![];
+    for entry in fs::read_dir(socket("local")?.parent().unwrap())? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "name")
+            && path.with_extension("sock").exists()
+            && let Ok(n) = fs::read_to_string(path)
+        {
+            names.push(n);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn split_host(s: &str) -> Result<(String, u16)> {
+    if let Ok(addr) = s.parse::<std::net::SocketAddr>() {
+        return Ok((addr.ip().to_string(), addr.port()));
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((s.to_owned(), 5900));
+    }
+    if let Some((h, p)) = s.rsplit_once(':') {
+        ensure!(!h.is_empty() && !h.contains(':'), "Use [IPv6]:port");
+        return Ok((h.to_owned(), p.parse()?));
+    }
+    Ok((s.to_owned(), 5900))
+}
+
+pub async fn request(
+    host: &str,
+    name: &str,
+    args: Value,
+    login: Option<(String, Zeroizing<String>)>,
+) -> Result<Value> {
+    let path = socket(host)?;
+    // Keep simultaneous callers from queuing stale input behind a long operation.
+    let call_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("call"))?;
+    call_lock
+        .try_lock()
+        .context("Mac busy. Wait and inspect again before sending input")?;
+    let mut stream = match UnixStream::connect(&path).await {
+        Ok(s) => {
+            ensure!(
+                login.is_none(),
+                "Session exists. Disconnect before changing credentials"
+            );
+            s
+        }
+        Err(_) if name == "disconnect" => {
+            return Ok(json!({"content":[{"type":"text","text":"Already disconnected"}]}));
+        }
+        Err(_) => {
+            if let Some((user, pass)) = &login {
+                config::credentials(user.clone(), pass.to_string())?;
+                split_host(host)?;
+            }
+            if login.is_none() {
+                ensure!(
+                    config::profiles()?.contains_key(host),
+                    "Unknown Mac. Configure ~/.config/bookscreen/hosts.json or use connect HOST --user USER --password-stdin"
+                );
+            }
+            let mut child = Command::new(std::env::current_exe()?)
+                .arg("__worker")
+                .arg(host)
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut pipe = child.stdin.take().unwrap();
+            if let Some((user, pass)) = login {
+                writeln!(pipe, "{user}")?;
+                pipe.write_all(pass.as_bytes())?;
+            }
+            drop(pipe);
+            // A short-lived CLI exits immediately. A persistent MCP parent must reap workers.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            let mut connected = None;
+            for _ in 0..150 {
+                if let Ok(s) = UnixStream::connect(&path).await {
+                    connected = Some(s);
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            connected.context("Could not start local session. Check socket path and permissions")?
+        }
+    };
+    let packet = json!({"host":host,"name":name,"args":args});
+    stream.write_all(&serde_json::to_vec(&packet)?).await?;
+    stream.write_all(b"\n").await?;
+    let mut line = String::new();
+    timeout(
+        Duration::from_secs(100),
+        BufReader::new(stream).read_line(&mut line),
+    )
+    .await
+    .context("Session timed out. Inspect before retrying")??;
+    ensure!(
+        !line.is_empty(),
+        "Connection lost. Inspect before retrying input"
+    );
+    let value: Value = serde_json::from_str(&line)?;
+    if let Some(msg) = value["error"].as_str() {
+        bail!("{msg}")
+    }
+    Ok(value)
+}
+
+async fn connect(host: &str, provided: &str) -> Result<Mac> {
+    let (address, port, creds) = if provided.is_empty() {
+        let p = config::profiles()?
+            .remove(host)
+            .context("Unknown Mac profile")?;
+        let addr = p.address.clone();
+        let port = p.port.unwrap_or(5900);
+        (addr, port, p.resolve().await?)
+    } else {
+        let (user, password) = provided.split_once('\n').context("Missing login")?;
+        let (addr, port) = split_host(if host == "local" { "127.0.0.1" } else { host })?;
+        (
+            addr,
+            port,
+            config::credentials(user.to_owned(), password.to_owned())?,
+        )
+    };
+    if host == "local" {
+        ensure!(
+            address == "127.0.0.1" || address == "::1",
+            "local must use loopback"
+        );
+    }
+    Mac::connect(address, port, creds).await
+}
+
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(self.0.with_extension("name"));
+    }
+}
+
+pub async fn worker(host: &str) -> Result<()> {
+    let path = socket(host)?;
+    let mut secret = Zeroizing::new(String::new());
+    std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut secret)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock().context("Session already exists")?;
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    let _cleanup = Cleanup(path.clone());
+    let mut mac = None;
+    loop {
+        let Ok(conn) = timeout(
+            Duration::from_secs(if mac.is_some() { 180 } else { 4 }),
+            listener.accept(),
+        )
+        .await
+        else {
+            break;
+        };
+        let mut conn = BufReader::new(conn?.0);
+        let mut line = String::new();
+        if timeout(Duration::from_secs(3), conn.read_line(&mut line)).await?? == 0 {
+            continue;
+        }
+        let packet: Value = serde_json::from_str(&line)?;
+        ensure!(packet["host"] == host, "Target mismatch");
+        let name = packet["name"].as_str().context("Missing action")?;
+        let mut extra = [0; 1];
+        let action = async {
+            if name == "disconnect" {
+                return Ok(json!({"content":[{"type":"text","text":"Disconnected"}]}));
+            }
+            if mac.is_none() {
+                mac = Some(connect(host, &secret).await?);
+                secret.zeroize();
+                fs::write(path.with_extension("name"), host)?;
+            }
+            mac.as_ref()
+                .unwrap()
+                .call(name, packet["args"].clone())
+                .await
+        };
+        // EOF (including MCP cancellation) drops the entire connection. No stale input.
+        let result = tokio::select! {
+          biased;
+          _=conn.read(&mut extra)=>break,
+          r=timeout(Duration::from_secs(95),action)=>r.unwrap_or_else(|_|Err(anyhow::anyhow!("Operation timed out. Inspect before retrying"))),
+        };
+        let stop = name == "disconnect"
+            || mac.is_none()
+            || result.is_err()
+                && matches!(
+                    name,
+                    "pointer"
+                        | "key_down"
+                        | "key_up"
+                        | "type_text"
+                        | "click"
+                        | "drag"
+                        | "scroll"
+                        | "key"
+                );
+        let reply = result.unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+        conn.get_mut()
+            .write_all(&serde_json::to_vec(&reply)?)
+            .await?;
+        conn.get_mut().write_all(b"\n").await?;
+        if stop {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ports_and_ipv6() {
+        assert_eq!(
+            split_host("mini.local").unwrap(),
+            ("mini.local".into(), 5900)
+        );
+        assert_eq!(split_host("[::1]:5901").unwrap(), ("::1".into(), 5901));
+        assert_eq!(split_host("::1").unwrap(), ("::1".into(), 5900));
+        assert!(split_host("mini:65536").is_err());
+        assert!(socket("../../wrong").is_err());
+    }
+}
