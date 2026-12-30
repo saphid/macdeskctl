@@ -1,5 +1,6 @@
 """Staged launcher tests. Empty home, same-host only, no configured login."""
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -50,16 +51,44 @@ def stage(home, old=False):
             shutil.copyfile(SHIM if dest == cmd else ROOT / path, dest)
     cmd.chmod(0o700)
     if not old:
-        (root / "discovery.json").write_text(json.dumps(snapshot(BINARY)))
+        data = json.dumps(snapshot(BINARY), separators=(",", ":")).encode()
+        (root / "discovery.json").write_bytes(data)
+        files = {"discovery.json": hashlib.sha256(data).hexdigest()}
+        (root / "installed.json").write_text(json.dumps({"files": files}))
     return [cmd, LOCAL]
 
 
 @contextlib.contextmanager
-def staged(old=False):
+def staged(old=False, success=False):
     if LOCAL not in ("forgebook", "corebook", "relaybook"):
         raise RuntimeError("requires a Book")
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-        yield stage(Path(tmp), old), {"HOME": tmp}
+        cmd = stage(Path(tmp), old)
+        if success:
+            # Only in the temporary copy. Replay the actual handshake into a new
+            # credential-free release, replacing the desktop operation with ping.
+            script = Path(tmp) / ".local/share/peephole/launch.py"
+            fixture = """
+anonymous, rpc = server, exchange
+
+def server(target=None):
+    return anonymous()
+
+def exchange(pair, request, send, **kwargs):
+    if request.get("method") != "tools/call":
+        return rpc(pair, request, send, **kwargs)
+    reply = rpc(pair, dict(jsonrpc="2.0", id=request["id"], method="ping"), send, **kwargs)
+    if reply.get("result") != {}:
+        raise RuntimeError("Synthetic ping failed")
+    text = sys.argv[1] + ":" + request["params"]["arguments"].get("marker", "ok")
+    reply["result"] = {"content": [{"type": "text", "text": text}]}
+    return reply
+
+"""
+            marker = 'if __name__ == "__main__":'
+            assert marker in script.read_text()
+            script.write_text(script.read_text().replace(marker, fixture + marker))
+        yield cmd, {"HOME": tmp}
 
 
 def pipeline(side, data, count):
@@ -222,3 +251,50 @@ def exchange(pair, request, send, replay=False, **kwargs):
                         timer.cancel()
                         if proc.poll() is None:
                             proc.kill()
+
+    def test_malformed_initialize_parity(self):
+        with staged() as new, staged(True) as base:
+            for change in ({"capabilities": {"roots": False}},
+                           {"clientInfo": {"name": "x", "version": "1", "title": False}},
+                           {"capabilities": {"roots": {"listChanged": True}}}):
+                init = json.loads(discovery().splitlines()[0])
+                init["params"].update(change)
+                data = json.dumps(init).encode() + b"\n"
+                self.assertEqual(pipeline(new, data, 1), pipeline(base, data, 1))
+
+    def test_snapshot_unavailable_or_changed(self):
+        with staged() as side:
+            path = Path(side[1]["HOME"]) / ".local/share/peephole/discovery.json"
+            data = json.loads(path.read_text())
+            data["tools/list"]["tools"][0]["name"] = "stale"
+            for content in (json.dumps(data), "{", None):
+                if content is None:
+                    path.unlink()
+                else:
+                    path.write_text(content)
+                replies = {r["id"]: r for r in pipeline(side, discovery(), 3)}
+                self.assertEqual(replies[0]["result"]["tools"][0]["name"], "click")
+
+    def test_isolated_synthetic_handoffs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with staged(success=True) as (cmd, env):
+            def run(target):
+                marker = target * 2000
+                action = frames(dict(id=3, method="tools/call",
+                    params=dict(name="screen_info", arguments=dict(marker=marker))))
+                replies = pipeline(([cmd[0], target], env), discovery() + action + LIST, 5)
+                self.assertEqual(replies[3]["result"]["content"][0]["text"], target + ":" + marker)
+                self.assertEqual(replies[1]["result"], replies[4]["result"])
+                for tool in replies[1]["result"]["tools"]:
+                    self.assertTrue(tool["description"].startswith(target + " shared desktop. "))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(run, ("corebook", "relaybook")))
+
+    def test_handoff_at_prefix_boundary(self):
+        with staged(success=True) as side:
+            handshake = b"".join(discovery().splitlines(True)[:2])
+            for size in (8191, 8192, 8193):
+                action = b" " * (size - len(handshake) - len(CALL)) + CALL
+                replies = pipeline(side, discovery() + action + LIST, 5)
+                self.assertEqual(replies[3]["result"]["content"][0]["text"], LOCAL + ":ok")
+                self.assertEqual(replies[1]["result"], replies[4]["result"])

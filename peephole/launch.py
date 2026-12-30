@@ -300,12 +300,10 @@ class Bridge:
             self.reset()
 
 
-def resume(fd, pid, count):
-    # Drain before waiting. A failed writer must never leave a truncated action.
+def resume(fd, count):
+    # The native launcher closes the writer before exec.
     with os.fdopen(fd, "rb") as pipe:
         pending = io.BytesIO(pipe.read())
-    if os.waitpid(pid, 0)[1]:
-        raise RuntimeError("Incomplete discovery handoff")
     handshake = [json.loads(pending.readline()) for _ in range(count)]
 
     def lines():
@@ -351,5 +349,5 @@ if __name__ == "__main__":
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
-    handoff = resume(*map(int, sys.argv[2:])) if len(sys.argv) == 5 else None
+    handoff = resume(*map(int, sys.argv[2:])) if len(sys.argv) == 4 else None
     main(sys.argv[1], handoff)

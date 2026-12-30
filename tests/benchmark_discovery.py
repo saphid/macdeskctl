@@ -55,13 +55,16 @@ def idle(side, old, expected, data):
         return sum(rss.values()) / 1024, sum(map(footprint, rss))
 
 
-def measure(side, data, expected):
+def measure(side, data, expected, success=False):
     start = time.perf_counter()
     with client(side) as p:
         assert exchange(p, data, 3) == expected
         ready = time.perf_counter()
         reply = exchange(p, CALL, 1)[3]["result"]
-        assert reply["isError"] and "items.json" in reply["content"][0]["text"]
+        if success:
+            assert reply == {"content": [{"type": "text", "text": LOCAL + ":ok"}]}
+        else:
+            assert reply["isError"] and "items.json" in reply["content"][0]["text"]
         end = time.perf_counter()
         assert exchange(p, LIST, 1)[4]["result"] == expected[0]["result"]
     return [(ready-start)*1000, (end-ready)*1000, (end-start)*1000]
@@ -90,11 +93,19 @@ def run():
                     signal.alarm(0)
                     rows.setdefault((phase, label), []).append(sample)
                     print(phase, label, *[round(x, 2) for x in sample], flush=True)
+    with staged(True, success=True) as base, staged(success=True) as new:
+        for i in range(8):
+            for label, side in (("base", base), ("new", new)):
+                signal.alarm(30)
+                sample = measure(side, data, expected, success=True)
+                signal.alarm(0)
+                if i:  # warm each staged copy once before fresh-process timing
+                    rows.setdefault(("synthetic success", label), []).append(sample)
     for (phase, label), runs in rows.items():
         names = ("RSS MiB", "footprint MiB") if phase == "idle" else ("discovery", "first call", "total")
         for name, values in zip(names, zip(*runs)):
             print(phase, label, name, *(round(f(values), 2) for f in (statistics.median, min, max)))
-    print("108 validated discoveries, 28 expected tool errors, 28 recovered lists, 0 unexpected failures")
+    print("124 validated discoveries, 28 expected tool errors, 16 synthetic successes, 44 follow-up lists, 0 unexpected failures")
 
 
 if __name__ == "__main__":
