@@ -21,7 +21,7 @@ use crate::base::{Res, Void};
 use crate::framebuffer::Framebuffer;
 use crate::keys::{Combo, Stroke, text_strokes};
 use crate::rfb::proto::{buttons, security};
-use crate::screenshot::{Region, ScreenSpace, Shot, render};
+use crate::screenshot::{Region, ScreenSpace, Shot};
 use crate::session::{Change, Input, Session, SessionConfig, State};
 
 /// The tools that send input; `--view-only` removes them.
@@ -277,14 +277,7 @@ impl Peephole {
             }
         };
         let fresh = self.session.freshen(area, FRESH_WAIT).await?;
-        let space_edge = self.max_edge;
-        let (shot, space, fb_size) = self
-            .session
-            .inspect(move |fb| {
-                let space = ScreenSpace::new(fb.width(), fb.height(), space_edge);
-                render(fb, &space, region, max_edge).map(|shot| (shot, space, (fb.width(), fb.height())))
-            })
-            .await??;
+        let (shot, space, fb_size) = self.session.screenshot(self.max_edge, region, max_edge).await?;
         let mut text = describe(&shot, &space, fb_size);
         if !fresh {
             let _ = write!(text, " The server sent no fresh frame within {} s, so this may predate your last input.", FRESH_WAIT.as_secs());
