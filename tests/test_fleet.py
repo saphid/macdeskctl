@@ -33,9 +33,11 @@ class Fleet(unittest.TestCase):
             fleet.install_route(note, rule)
             fleet.install_route(note, rule)
             self.assertEqual(note.read_text(), "Other rules\n\n" + rule)
+            self.assertTrue(doctor.routing_ok(note, rule.strip()))
             paths = {"skill": note}
             before = doctor.hashes(paths)
             note.write_text("stale")
+            self.assertFalse(doctor.routing_ok(note, rule.strip()))
             self.assertEqual(doctor.drift(before, doctor.hashes(paths)), ["skill"])
 
     def test_cache_recipe_and_artifacts(self):

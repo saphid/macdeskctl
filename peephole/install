@@ -54,15 +54,14 @@ done
 install -m 700 peephole-book "$HOME/.local/bin/peephole-book"
 install -m 600 SKILL.md "$HOME/.agents/skills/peephole/SKILL.md"
 /usr/bin/python3 fleet.py --install-route
-cd "$dest"
-/usr/bin/python3 -c "import doctor,json; print(json.dumps(doctor.hashes(doctor.files())))" > installed.json.new
-mv installed.json.new installed.json'
+install -m 600 installed.json "$dest/"'
 for host in "${hosts[@]}"; do
   arch=$(on_book "$host" uname -m)
   [[ $arch = arm64 || $arch = x86_64 ]]
   cp "$staging/$arch" "$staging/peephole"
+  (cd "$staging" && /usr/bin/python3 -c "import doctor,json; print(json.dumps(doctor.release(),sort_keys=True))" > installed.json)
   echo "$host ($arch)"
   COPYFILE_DISABLE=1 tar -C "$staging" -cf - peephole launch.py peephole-book SKILL.md \
-    keychain.py doctor.py seed verify.py op-agent fleet.py routing.md book_config.py | on_book "$host" "$deploy"
+    keychain.py doctor.py seed verify.py op-agent fleet.py routing.md book_config.py installed.json | on_book "$host" "$deploy"
   on_book "$host" '"$HOME/.local/bin/peephole-book" doctor'
 done

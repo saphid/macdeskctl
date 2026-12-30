@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "peephole"))
 import launch
+import verify
 
 
 class Session(unittest.TestCase):
@@ -40,7 +41,11 @@ class Session(unittest.TestCase):
         with patch.object(launch, "server", server), patch.object(launch, "exchange", exchange), \
                 patch.object(launch, "LOCAL", "corebook"), patch.object(sys, "stdin", stream), \
                 contextlib.redirect_stdout(output):
-            launch.main("relaybook")
+            bridge = launch.Bridge("relaybook")
+            for request in requests:
+                bridge.accept(request)
+            bridge.queue.put(None)
+            bridge.run()
         self.assertEqual(calls, [2, 3])
         self.assertEqual(opened, [None, "relaybook", "relaybook"])
         self.assertNotIn("sensitive diagnostic", output.getvalue())
@@ -81,10 +86,8 @@ class Session(unittest.TestCase):
             for module in (Path(launch.__file__), Path(launch.keychain.__file__),
                            Path(__file__).resolve().parents[1] / "book_config.py"):
                 copyfile(module, target / module.name)
-            result = subprocess.run([sys.executable, str(target / "launch.py"), launch.LOCAL],
-                env={"HOME": home}, text=True, capture_output=True, timeout=10, check=True,
-                input="".join(json.dumps(dict(jsonrpc="2.0", **m))+"\n" for m in messages))
-        replies = {r["id"]: r["result"] for r in map(json.loads, result.stdout.splitlines()) if "id" in r}
+            replies = verify.rpc([sys.executable, str(target / "launch.py"), launch.LOCAL],
+                                 messages, timeout=10, env={"HOME": home})
         self.assertEqual(len(replies[2]["tools"]), 9)
         self.assertTrue(replies[3]["isError"])
         self.assertIn("items.json", replies[3]["content"][0]["text"])
@@ -140,3 +143,39 @@ class Session(unittest.TestCase):
             bridge.run()
         self.assertEqual([c.args for c in server.call_args_list], [(None,), ("corebook",)])
         self.assertEqual(len(replies), 3)
+
+    def test_eof_stops_active_wait_and_discards_queued_click(self):
+        started, killed = threading.Event(), threading.Event()
+        proc = Mock()
+        proc.kill.side_effect = killed.set
+        calls = []
+
+        def hold(pair, request, send, **kwargs):
+            calls.append(request["id"])
+            started.set()
+            killed.wait(3)
+            raise BrokenPipeError()
+
+        def lines():
+            yield b'{"method":"tools/call","id":1,"params":{"name":"wait_for_change"}}\n'
+            self.assertTrue(started.wait(2))
+            yield b'{"method":"tools/call","id":2,"params":{"name":"click"}}\n'
+
+        with patch.object(launch, "server", return_value=contextlib.nullcontext((proc, None))), \
+                patch.object(launch, "exchange", hold), patch.object(sys, "stdin", Mock(buffer=lines())):
+            launch.main("corebook")
+        self.assertTrue(killed.is_set())
+        self.assertEqual(calls, [1])
+
+    def test_bad_params_then_discovery(self):
+        bridge = launch.Bridge("corebook")
+        replies = []
+        bridge.send = replies.append
+        bridge.accept(dict(method="tools/call", id=1, params=None))
+        bridge.accept(dict(method="tools/list", id=2))
+        bridge.queue.put(None)
+        with patch.object(launch, "server", return_value=contextlib.nullcontext((Mock(), None))), \
+                patch.object(launch, "exchange", return_value={"id": 2, "result": {"tools": []}}):
+            bridge.run()
+        self.assertEqual(replies[0]["error"]["code"], -32602)
+        self.assertEqual(replies[1]["id"], 2)

@@ -12,11 +12,14 @@ root = Path(__file__).resolve().parent
 home = Path.home()
 
 
-def files():
+def files(staged=False):
     paths = {name: root / name for name in (
         "peephole", "launch.py", "keychain.py", "verify.py", "book_config.py", "doctor.py", "seed")}
     paths["launcher"] = home / ".local/bin/peephole-book"
     paths["skill"] = home / ".agents/skills/peephole/SKILL.md"
+    if staged:
+        paths["launcher"] = root / "peephole-book"
+        paths["skill"] = root / "SKILL.md"
     return paths
 
 
@@ -29,13 +32,24 @@ def drift(expected, actual):
     return [name for name in actual if not actual[name] or actual[name] != expected.get(name)]
 
 
+def routing_ok(path, line):
+    return path.is_file() and path.read_text().splitlines().count(line) == 1
+
+
+def release():
+    paths = files(staged=True)
+    return {"files": hashes(paths), "route": (root / "routing.md").read_text().strip()}
+
+
 def main():
     issues = []
     try:
         expected = json.loads((root / "installed.json").read_text())
-        for name in drift(expected, hashes(files())):
+        if not routing_ok(home / ".local/share/agent-operating-standard/host-facts.md", expected["route"]):
+            issues.append("Missing or duplicated host-facts route for Peephole")
+        for name in drift(expected["files"], hashes(files())):
             issues.append(f"Changed or missing installed file: {name}")
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         issues.append("Missing or invalid installation manifest")
     try:
         configured_items()

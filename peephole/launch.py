@@ -199,6 +199,17 @@ class Bridge:
 
     def accept(self, message):
         method = message.get("method")
+        if "id" in message and type(message["id"]) not in (str, int):
+            self.send({"jsonrpc": "2.0", "id": None,
+                       "error": {"code": -32600, "message": "Invalid request ID"}})
+            return
+        if not isinstance(message.get("params", {}), dict):
+            if "id" in message:
+                self.send({"jsonrpc": "2.0", "id": message["id"],
+                           "error": {"code": -32602, "message": "Expected object parameters"}})
+            return
+        if method == "tools/call" and "id" not in message:
+            return
         if method == "ping" and "id" in message:
             self.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
             return
@@ -215,6 +226,10 @@ class Bridge:
         item = Request(message)
         if "id" in message:
             with self.lock:
+                if message["id"] in self.pending:
+                    self.send({"jsonrpc": "2.0", "id": message["id"],
+                               "error": {"code": -32600, "message": "Duplicate active ID"}})
+                    return
                 self.pending[message["id"]] = item
         self.queue.put(item)
 
@@ -300,14 +315,13 @@ def main(target):
             except (ValueError, TypeError, AttributeError):
                 bridge.send({"jsonrpc": "2.0", "id": None,
                              "error": {"code": -32700, "message": "Invalid MCP request"}})
-    except SystemExit:
+    finally:
+        # EOF is a disconnect, not permission to finish the input queue.
         with bridge.lock:
             for item in bridge.pending.values():
                 item.cancelled = True
                 if item.proc:
                     item.proc.kill()
-        raise
-    finally:
         bridge.queue.put(None)
         thread.join()
 
