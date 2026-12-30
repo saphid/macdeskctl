@@ -41,6 +41,7 @@ use crate::rfb::{
     AuthError, ClientMessage, MessageReader, PixelFormat, ServerMessage, Version, handshake,
     proto::{encoding, security},
 };
+use crate::screenshot::{Region, ScreenSpace, Shot, render};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -218,7 +219,7 @@ impl Input {
 
 /// A handle on the background connection. Dropping it stops the connection.
 pub struct Session {
-    framebuffer: Arc<RwLock<Framebuffer>>,
+    framebuffer: Arc<Frame>,
     frames: watch::Receiver<u64>,
     state: watch::Receiver<State>,
     activity: Arc<watch::Sender<Activity>>,
@@ -240,7 +241,7 @@ impl Session {
     /// Starts connecting in the background.
     #[must_use]
     pub fn spawn(config: SessionConfig) -> Self {
-        let framebuffer = Arc::new(RwLock::new(Framebuffer::default()));
+        let framebuffer = Arc::new(Frame::default());
         let (frames_tx, frames) = watch::channel(0);
         let (state_tx, state) = watch::channel(State::Idle);
         let activity = Arc::new(watch::Sender::new(Activity::default()));
@@ -282,7 +283,7 @@ impl Session {
 
     /// The current frame. Hold it briefly: the reader waits for it to paint the next update.
     pub fn framebuffer(&self) -> RwLockReadGuard<'_, Framebuffer> {
-        read(&self.framebuffer)
+        self.framebuffer.read()
     }
 
     /// Runs `f` on the current frame on a blocking thread, for work too heavy for the async
@@ -293,7 +294,17 @@ impl Session {
     /// When the blocking task panics.
     pub async fn inspect<R: Send + 'static>(&self, f: impl FnOnce(&Framebuffer) -> R + Send + 'static) -> Res<R> {
         let framebuffer = self.framebuffer.clone();
-        tokio::task::spawn_blocking(move || f(&read(&framebuffer))).await.context("the screenshot task failed")
+        tokio::task::spawn_blocking(move || f(&framebuffer.read())).await.context("the screenshot task failed")
+    }
+
+    pub(crate) async fn screenshot(&self, space_edge: u32, region: Option<Region>, max_edge: u32) -> Res<(Arc<Shot>, ScreenSpace, (u16, u16))> {
+        let frame = self.framebuffer.clone();
+        self.inspect(move |fb| {
+            let space = ScreenSpace::new(fb.width(), fb.height(), space_edge);
+            let shot = frame.shot(fb, space, region, max_edge)?;
+            Ok((shot, space, (fb.width(), fb.height())))
+        })
+        .await?
     }
 
     /// Waits up to `wait` for a connection with a current frame, connecting an idle session.
@@ -429,7 +440,7 @@ impl Session {
 
 /// What the background task publishes.
 struct Shared {
-    framebuffer: Arc<RwLock<Framebuffer>>,
+    framebuffer: Arc<Frame>,
     frames: watch::Sender<u64>,
     state: watch::Sender<State>,
     activity: Arc<watch::Sender<Activity>>,
@@ -437,13 +448,52 @@ struct Shared {
     refreshes: Mutex<Vec<Refresh>>,
 }
 
-/// A poisoned lock means a reader panicked mid-paint; the pixels are still pixels, so carry on.
-fn read(lock: &RwLock<Framebuffer>) -> RwLockReadGuard<'_, Framebuffer> {
-    lock.read().unwrap_or_else(PoisonError::into_inner)
+const MAX_CACHED_PNG: usize = 512 * 1024;
+
+struct CachedShot {
+    space: ScreenSpace,
+    region: Option<Region>,
+    max_edge: u32,
+    shot: Arc<Shot>,
 }
 
-fn write(lock: &RwLock<Framebuffer>) -> RwLockWriteGuard<'_, Framebuffer> {
-    lock.write().unwrap_or_else(PoisonError::into_inner)
+#[derive(Default)]
+struct Frame {
+    pixels: RwLock<Framebuffer>,
+    last: Mutex<Option<CachedShot>>,
+}
+
+impl Frame {
+    fn read(&self) -> RwLockReadGuard<'_, Framebuffer> {
+        self.pixels.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Framebuffer> {
+        // Always lock pixels first. Invalidate before even a partial or failed update,
+        // including DesktopSize and replacement on a new connection.
+        let pixels = self.pixels.write().unwrap_or_else(PoisonError::into_inner);
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        pixels
+    }
+
+    // The caller holds the pixel read lock through lookup, render and publication.
+    fn shot(&self, fb: &Framebuffer, space: ScreenSpace, region: Option<Region>, max_edge: u32) -> Res<Arc<Shot>> {
+        if let Some(hit) = &*self.last.lock().unwrap_or_else(PoisonError::into_inner)
+            && hit.space == space && hit.region == region && hit.max_edge == max_edge
+        {
+            return Ok(hit.shot.clone());
+        }
+        let mut shot = render(fb, &space, region, max_edge)?;
+        if shot.png.len() <= MAX_CACHED_PNG {
+            // The encoder reserves a quarter of the uncompressed image even for flat colours.
+            shot.png.shrink_to_fit();
+        }
+        let shot = Arc::new(shot);
+        if shot.png.capacity() <= MAX_CACHED_PNG {
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(CachedShot { space, region, max_edge, shot: shot.clone() });
+        }
+        Ok(shot)
+    }
 }
 
 /// 0.5 s, doubling to 30 s.
@@ -556,7 +606,7 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
         .map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
-    *write(&shared.framebuffer) = Framebuffer::new(width, height);
+    *shared.framebuffer.write() = Framebuffer::new(width, height);
 
     let (rd, mut wr) = tcp.into_split();
     let mut out = Vec::with_capacity(64);
@@ -602,14 +652,14 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
     let mut reader = MessageReader::new();
     loop {
         let size = {
-            let fb = read(&shared.framebuffer);
+            let fb = shared.framebuffer.read();
             (fb.width(), fb.height())
         };
         if reader.read(rd, size).await? != ServerMessage::FramebufferUpdate {
             continue;
         }
         let (applied, width, height) = {
-            let mut fb = write(&shared.framebuffer);
+            let mut fb = shared.framebuffer.write();
             let applied = reader.apply(&mut fb)?;
             (applied, fb.width(), fb.height())
         };
@@ -679,6 +729,39 @@ mod unit {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn same_render_is_shared_only_until_a_write() {
+        let frame = Frame::default();
+        *frame.write() = Framebuffer::new(32, 32);
+        let capture = |edge| frame.shot(&frame.read(), ScreenSpace::new(32, 32, 32), None, edge).unwrap();
+        let first = capture(32);
+        assert!(Arc::ptr_eq(&first, &capture(32)));
+        assert_eq!(capture(16).width, 16);
+        let second = capture(32);
+        assert!(!Arc::ptr_eq(&first, &second));
+        frame.write().fill(&Rect::new(0, 0, 1, 1), [255; 3]).unwrap();
+        assert_ne!(second.png, capture(32).png);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn oversized_render_is_not_retained() {
+        let frame = Frame::default();
+        let mut fb = Framebuffer::new(512, 512);
+        let mut seed = 1_u32;
+        for y in 0..512 {
+            for byte in fb.span_mut(0, y, 512) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = seed.to_be_bytes()[0];
+            }
+        }
+        *frame.write() = fb;
+        let shot = frame.shot(&frame.read(), ScreenSpace::new(512, 512, 512), None, 512).unwrap();
+        assert!(shot.png.len() > MAX_CACHED_PNG);
+        assert!(frame.last.lock().unwrap().is_none());
+    }
 
     #[test]
     fn backoff_doubles_up_to_a_cap() {
