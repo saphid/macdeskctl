@@ -93,6 +93,23 @@ async fn a_view_only_session_catches_up_after_a_pause_too() {
 }
 
 #[tokio::test]
+async fn concurrent_waits_compare_their_own_regions_and_cancellation_leaves_the_stream_running() {
+    let server = VideoServer::start(WIDTH, HEIGHT).await;
+    let session = session(server.addr, true, PAUSING);
+    session.ready(WAIT).await.unwrap();
+
+    let (moving, quiet, cancelled) = tokio::join!(
+        session.wait_for_change(FULL, WAIT, Duration::ZERO),
+        session.wait_for_change(MARK, PAUSE * 2, Duration::ZERO),
+        tokio::time::timeout(PAUSE, session.wait_for_change(FRAME, WAIT, WAIT)),
+    );
+    assert!(matches!(moving, Ok(Change::Settled { .. })), "{moving:?}");
+    assert_eq!(quiet.unwrap(), Change::None);
+    assert!(cancelled.is_err());
+    assert!(matches!(session.wait_for_change(FRAME, WAIT, Duration::ZERO).await.unwrap(), Change::Settled { .. }));
+}
+
+#[tokio::test]
 async fn a_long_wait_keeps_the_stream_going() {
     let server = VideoServer::start(WIDTH, HEIGHT).await;
     let session = session(server.addr, false, PAUSING);
