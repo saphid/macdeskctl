@@ -6,7 +6,7 @@ The initial prediction was that dropping the previous RGB frame on idle close wo
 
 That prediction failed a control before the change. I allocated two 3456 × 2234 × 3 byte vectors in a standalone Rust process, touched both, dropped one and then the other, and sampled physical footprint and `vmmap` after each drop. Both samples were 45.53 MiB. One live and one empty large allocation became two empty allocations. macOS can keep those pages charged, even compressed. This is why a test that only checks an empty vector misses the problem.
 
-The revised prediction was that releasing **both** the desktop and decoder storage through anonymous mappings would remove about 44 MiB of idle footprint. The principal limit is two RGB buffers at 22.09 MiB each, plus the runtime and smaller allocations that remain. The decoder still needs independent scratch space so tools never see a partially received update. The patch uses the safe anonymous API of locked `memmap2` for buffers at least 1 MiB, with a heap fallback on mapping failure. The fallback preserves behavior but can lose the footprint benefit.
+The revised prediction was that releasing **both** the desktop and decoder storage through anonymous mappings would remove about 44 MiB of idle footprint. The principal limit is two RGB buffers at 22.09 MiB each, plus the runtime and smaller allocations that remain. The decoder still needs independent scratch space so tools never see a partially received update. The decoder and framebuffer use the safe anonymous API of locked `memmap2` for buffers at least 1 MiB, with a heap fallback on mapping failure. The fallback preserves behavior but can lose the footprint benefit.
 
 ## Reproduce
 
@@ -16,71 +16,81 @@ On Apple Silicon with Git, Xcode tools, rustup and the dated nightly in the vend
 set -eu
 d=$(mktemp -d)
 mkdir "$d/before" "$d/after"
-git archive HEAD:vendor/peephole | tar xf - -C "$d/before"
-peephole/compile --archive | tar xf - -C "$d/after"
-export CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_TARGET_DIR="$d/target"
+git archive 99128c178f07beb15eeb740ee33db69412e74c47:vendor/peephole | tar xf - -C "$d/before"
+git archive HEAD:vendor/peephole | tar xf - -C "$d/after"
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_TARGET_DIR="$d/target"
 for side in before after; do
   (cd "$d/$side" && cargo build --locked --release --target aarch64-apple-darwin)
   cp "$d/target/aarch64-apple-darwin/release/peephole" "$d/$side-bin"
 done
-(cd "$d/after" && cargo test --locked -- --test-threads=2)
+(cd "$d/after" && cargo test --locked -- --test-threads=1)
 for flag in --profile --exercise '' --zrle; do
   /usr/bin/python3 benchmarks/idle.py "$d/before-bin" "$d/after-bin" $flag
 done
 ```
 
-The harness starts a fresh daemon with an empty environment for each observation. Only the disconnect timer changes to one second. A loopback RFB fixture verifies the full non-incremental request on each connection, sends synthetic pixels and observes EOF. The first three columns are Darwin `ri_phys_footprint` in MiB after MCP initialization, after connected `screen_info`, and 100 ms after EOF. The fifth samples footprint again 100 ms after the second EOF, including any allocator retention from a default screenshot. The fourth column times MCP screenshot request through response including reconnect, transport, decode, resize and PNG encoding. PNG validation, including the expected first RGB pixel of the second desktop, happens outside the timer. Each run checks the second connected report and process exit. Any failed assertion aborts the run.
+The harness starts a fresh daemon with an empty environment for each observation. Only the disconnect timer changes to one second. A loopback RFB fixture verifies the full non-incremental request on each connection, sends synthetic pixels and observes EOF. The first three columns are Darwin `ri_phys_footprint` in MiB after MCP initialization, after connected `screen_info`, and 100 ms after EOF. The fourth column times MCP screenshot request through response including reconnect, transport, decode, resize and PNG encoding. The fifth column samples footprint again 100 ms after the second EOF, including any allocator retention from a default screenshot. PNG validation, including the expected first RGB pixel of the second desktop, happens outside the timer. Each run checks the second connected report and process exit. Any failed assertion aborts the run.
 
 The separate profile takes an idle `vmmap` summary. The exercise checks both colours, holds the second frame for 1.25 seconds to cross the idle deadline during a screenshot, then offers an unsupported security type on a third connection and checks the stopped report retains the last geometry and input status. No login or real desktop is involved.
 
+## Verification against main at `99128c1`
+
+The candidate uses vendored tree `cf8a5895d2ca84628cba56e8d609cfae57fa39d8`, pinned in `peephole/compile`. The same locked build recipe applies to each tree. The launcher, routing and packaging checks are separate from the daemon benchmark. Run them without a live desktop by pointing discovery at the candidate in an empty temporary home.
+
+```sh
+mkdir -p "$d/home/.local/share/peephole"
+ln -s "$d/after-bin" "$d/home/.local/share/peephole/peephole"
+HOME="$d/home" /usr/bin/python3 -m unittest discover -v -s tests
+```
+
+The framebuffer test checks that idle release leaves no addressable pixels, even after repeated release, and that a different desktop replaces the reported dimensions. The session test checks the live slice after server-observed close and the freshly painted region on reconnect. The mock input test breaks a gesture across a reconnect and checks that the old input never reaches the second socket. The launcher tests cover cancellation, tunnel recovery and discovery, including a missing configuration.
+
 ## Results on 30 December 2026
 
-Apple Silicon, 18 logical cores, pinned nightly 2026-10-23, locked release builds, five alternating pairs per encoding. Other builds and Python workloads were active (one-minute load 25.5 at the start). The comparison is for the daemon alone on synthetic 3456 × 2234 frames. It excludes the launcher, remote network, authentication and SSH. Reconnect timing is inconclusive under this load. Reallocating and faulting pages on reconnect can cost time.
+Idle footprint after Raw screen_info fell by 44.20 MiB. After a default screenshot the reduction was 44.25 MiB, with additional heap storage retained from image processing. A separate Raw profile showed 22.1 MiB live and 22.1 MiB empty in Malloc Large after baseline disconnect. Neither row remained after the change.
 
-The separate Raw profile showed 22.1 MiB live and 22.1 MiB empty in Malloc Large after baseline disconnect. Neither row remained in the patched daemon. The idle session test separately asserts the live pixel slice is empty before reconnect. Memory after a screenshot remains higher because screenshot processing also uses heap buffers. Active memory is not the target.
+Both reconnect medians increased. The ranges overlap, so the timing result is inconclusive. Reallocating and faulting pages on reconnect can cost time. ZRLE grows its scratch arena in stages. The larger memory differences include allocator retention across growth and reconnects and depend on the tile mix.
 
-Each cell below shows median (minimum–maximum). All measured reconnects returned the changed colour, with zero failed runs.
+Apple Silicon, 18 logical cores, pinned nightly 2026-10-23, sequential locked release builds with one Cargo job. One-minute load was 10.91 at the start with Python and Swift workloads active. Five alternating pairs per encoding, median (minimum–maximum). All 20 measured reconnects returned the changed colour, with zero failed runs. The delayed frame and failed reconnect exercise passed, as did 96 Rust and 14 Bookscreen tests. The measurements cover the daemon alone on synthetic 3456 × 2234 frames and exclude the launcher, remote network, authentication and SSH.
 
-| Raw | Upstream | Patched |
+| Raw | 99128c1 | Candidate |
 | --- | --- | --- |
-| Before connection, MiB | 2.48 (2.42–2.55) | 2.39 (2.34–2.44) |
-| Connected, MiB | 47.30 (47.28–47.31) | 47.22 (47.22–47.27) |
-| Idle after screen_info, MiB | 47.33 (47.31–47.34) | 3.03 (3.03–3.08) |
-| Reconnect to screenshot, ms | 69.44 (54.74–202.96) | 83.39 (38.65–96.83) |
-| Idle after screenshot, MiB | 62.83 (62.67–62.89) | 18.47 (18.31–18.67) |
+| Before connection, MiB | 2.39 (2.38–2.45) | 2.41 (2.36–2.48) |
+| Connected, MiB | 47.23 (47.20–47.27) | 47.23 (47.20–47.31) |
+| Idle after screen_info, MiB | 47.28 (47.23–47.33) | 3.08 (3.03–3.14) |
+| Reconnect to screenshot, ms | 56.28 (50.84–104.03) | 63.74 (39.97–79.90) |
+| Idle after screenshot, MiB | 62.61 (62.50–62.66) | 18.36 (18.23–18.63) |
 
-| ZRLE with compressible raw tiles | Upstream | Patched |
+| ZRLE | 99128c1 | Candidate |
 | --- | --- | --- |
-| Before connection, MiB | 2.42 (2.41–2.53) | 2.42 (2.41–2.45) |
-| Connected, MiB | 58.97 (58.97–59.00) | 47.05 (47.02–47.11) |
-| Idle after screen_info, MiB | 59.00 (59.00–59.03) | 2.86 (2.83–2.94) |
-| Reconnect to screenshot, ms | 98.78 (67.95–151.89) | 65.26 (53.62–97.11) |
-| Idle after screenshot, MiB | 108.02 (106.17–108.22) | 18.17 (18.17–18.30) |
-
-ZRLE grows its scratch arena in stages. The larger deltas include allocator retention across growth and reconnects. They should not be extrapolated to arbitrary tile mixes or actual remote desktops.
+| Before connection, MiB | 2.41 (2.39–2.52) | 2.45 (2.41–2.52) |
+| Connected, MiB | 58.92 (58.88–59.06) | 47.13 (47.09–47.16) |
+| Idle after screen_info, MiB | 58.97 (58.94–59.09) | 2.95 (2.91–2.97) |
+| Reconnect to screenshot, ms | 39.77 (38.65–41.55) | 42.20 (36.73–43.17) |
+| Idle after screenshot, MiB | 106.39 (105.86–108.22) | 18.17 (18.06–18.27) |
 
 ### Observations in execution order
 
 ```text
-encoding build  initial_MiB connected_MiB idle_MiB reconnect_ms idle_after_shot_MiB
-Raw baseline 2.42 47.31 47.34 54.74 62.67
-Raw final 2.39 47.22 3.03 38.65 18.67
-Raw baseline 2.45 47.28 47.31 69.44 62.89
-Raw final 2.44 47.25 3.06 57.88 18.31
-Raw baseline 2.48 47.3 47.33 101.24 62.89
-Raw final 2.39 47.22 3.03 83.39 18.63
-Raw baseline 2.52 47.3 47.33 202.96 62.78
-Raw final 2.34 47.22 3.03 96.83 18.36
-Raw baseline 2.55 47.28 47.31 56.79 62.83
-Raw final 2.44 47.27 3.08 83.86 18.47
-ZRLE baseline 2.41 59.0 59.03 98.78 108.22
-ZRLE final 2.41 47.11 2.91 67.3 18.17
-ZRLE baseline 2.53 58.97 59.0 130.5 108.11
-ZRLE final 2.45 47.05 2.86 97.11 18.3
-ZRLE baseline 2.48 58.98 59.02 72.66 106.25
-ZRLE final 2.41 47.02 2.83 60.93 18.2
-ZRLE baseline 2.42 58.97 59.0 67.95 106.17
-ZRLE final 2.44 47.05 2.84 53.62 18.17
-ZRLE baseline 2.41 58.97 59.0 151.89 108.02
-ZRLE final 2.42 47.11 2.94 65.26 18.17
+encoding build initial_MiB connected_MiB idle_MiB reconnect_ms idle_after_shot_MiB
+Raw 99128c1 2.42 47.23 47.33 52.69 62.53
+Raw candidate 2.48 47.22 3.11 54.62 18.47
+Raw 99128c1 2.45 47.27 47.3 61.57 62.63
+Raw candidate 2.36 47.23 3.08 63.74 18.23
+Raw 99128c1 2.39 47.25 47.28 56.28 62.5
+Raw candidate 2.41 47.23 3.05 79.9 18.36
+Raw 99128c1 2.39 47.2 47.23 50.84 62.66
+Raw candidate 2.44 47.2 3.03 73.37 18.31
+Raw 99128c1 2.38 47.22 47.25 104.03 62.61
+Raw candidate 2.36 47.31 3.14 39.97 18.63
+ZRLE 99128c1 2.48 58.97 59.06 41.45 106.39
+ZRLE candidate 2.44 47.11 2.91 42.46 18.27
+ZRLE 99128c1 2.41 58.92 58.95 39.77 108.22
+ZRLE candidate 2.52 47.14 2.95 43.17 18.23
+ZRLE 99128c1 2.41 58.88 58.97 38.65 108.06
+ZRLE candidate 2.41 47.13 2.97 41.49 18.17
+ZRLE 99128c1 2.39 58.91 58.94 39.03 105.86
+ZRLE candidate 2.5 47.09 2.97 42.2 18.06
+ZRLE 99128c1 2.52 59.06 59.09 41.55 106.14
+ZRLE candidate 2.45 47.16 2.95 36.73 18.13
 ```

@@ -136,7 +136,7 @@ pub enum Change {
 /// What tools queue for the writer. One queue keeps a refresh behind the input it follows.
 #[derive(Debug)]
 enum Outgoing {
-    Message(ClientMessage),
+    Message(ClientMessage, u64, oneshot::Sender<()>),
     Refresh(Refresh),
 }
 
@@ -172,7 +172,7 @@ impl Activity {
 }
 
 /// Keeps the update stream going while a tool waits on it.
-struct Busy<'a>(&'a watch::Sender<Activity>);
+pub(crate) struct Busy<'a>(&'a watch::Sender<Activity>);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
@@ -186,12 +186,19 @@ impl Drop for Busy<'_> {
 /// Sends input to the server. Only a session that is not view-only has one.
 #[derive(Debug, Clone)]
 pub struct Input {
+    generation: Arc<AtomicU64>,
+    bound: Option<u64>,
     tx: mpsc::Sender<Outgoing>,
     /// Input messages queued so far.
     sent: Arc<AtomicU64>,
 }
 
 impl Input {
+    /// Keep all events in a gesture on the same connection.
+    pub(crate) fn gesture(&self) -> Self {
+        Self { bound: Some(self.generation.load(Ordering::Acquire)), ..self.clone() }
+    }
+
     /// Moves the pointer to framebuffer pixel (`x`, `y`) with `buttons` held.
     ///
     /// # Errors
@@ -212,7 +219,10 @@ impl Input {
 
     async fn send(&self, message: ClientMessage) -> Void {
         self.sent.fetch_add(1, Ordering::AcqRel);
-        queue(&self.tx, Outgoing::Message(message)).await
+        let generation = self.bound.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
+        let (ack, written) = oneshot::channel();
+        queue(&self.tx, Outgoing::Message(message, generation, ack)).await?;
+        written.await.context("connection changed during input; delivery may be partial, inspect before retrying")
     }
 }
 
@@ -245,11 +255,15 @@ impl Session {
         let (state_tx, state) = watch::channel(State::Idle);
         let activity = Arc::new(watch::Sender::new(Activity::default()));
         let (outgoing, outgoing_rx) = mpsc::channel(256);
+        let generation = Arc::new(AtomicU64::new(0));
         let input = (!config.view_only).then(|| Input {
+            generation: generation.clone(),
+            bound: None,
             tx: outgoing.clone(),
             sent: Arc::default(),
         });
         let shared = Shared {
+            generation,
             framebuffer: framebuffer.clone(),
             frames: frames_tx,
             state: state_tx,
@@ -418,7 +432,7 @@ impl Session {
     }
 
     /// Marks a tool that needs the update stream until the guard drops.
-    fn busy(&self) -> Busy<'_> {
+    pub(crate) fn busy(&self) -> Busy<'_> {
         self.activity.send_modify(|a| {
             a.busy += 1;
             a.used = Some(Instant::now());
@@ -429,6 +443,7 @@ impl Session {
 
 /// What the background task publishes.
 struct Shared {
+    generation: Arc<AtomicU64>,
     framebuffer: Arc<RwLock<Framebuffer>>,
     frames: watch::Sender<u64>,
     state: watch::Sender<State>,
@@ -457,6 +472,7 @@ async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver
         if shared.activity.borrow().idle_for(config.idle.disconnect) {
             // Connect only for a tool: a session nobody uses never touches the server.
             shared.state.send_replace(State::Idle);
+            write(&shared.framebuffer).release_pixels();
             let mut activity = shared.activity.subscribe();
             discarding(&mut outgoing, async {
                 let _ = activity.wait_for(|a| !a.idle_for(config.idle.disconnect)).await;
@@ -514,13 +530,18 @@ async fn next_outgoing(outgoing: &mut mpsc::Receiver<Outgoing>) -> Outgoing {
 }
 
 /// Resolves once no tool has used the session for `period`.
-async fn until_idle(activity: &watch::Sender<Activity>, period: Duration) {
-    let mut seen = activity.subscribe();
+async fn until_idle(shared: &Shared, period: Duration) {
+    let mut seen = shared.activity.subscribe();
     loop {
-        let current = *seen.borrow_and_update();
-        if current.idle_for(period) {
-            return;
-        }
+        let current = {
+            // Publish Idle before a racing tool can mark itself busy and see Connected.
+            let activity = seen.borrow_and_update();
+            if activity.idle_for(period) {
+                shared.state.send_replace(State::Idle);
+                return;
+            }
+            *activity
+        };
         // A busy tool says when it finishes; otherwise look again when the period would be up. A
         // period past what the clock can hold never ends.
         match current.used.filter(|_| current.busy == 0).and_then(|used| used.checked_add(period)) {
@@ -556,7 +577,11 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
         .map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
-    *write(&shared.framebuffer) = Framebuffer::new(width, height);
+    {
+        let mut fb = write(&shared.framebuffer);
+        shared.generation.fetch_add(1, Ordering::AcqRel);
+        *fb = Framebuffer::new(width, height);
+    }
 
     let (rd, mut wr) = tcp.into_split();
     let mut out = Vec::with_capacity(64);
@@ -583,9 +608,8 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     tokio::select! {
         result = read_loop(&mut rd, shared, desktop, &updated_tx, connected) => result.map(|never| match never {}),
         result = write_loop(&mut wr, shared, outgoing, updated_rx, config.idle.pause) => result.map(|never| match never {}),
-        () = until_idle(&shared.activity, config.idle.disconnect) => {
-            // Before the socket closes, so no tool takes this connection for a live one.
-            shared.state.send_replace(State::Idle);
+        () = until_idle(shared, config.idle.disconnect) => {
+            write(&shared.framebuffer).release_pixels();
             Ok(())
         }
     }
@@ -635,6 +659,7 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
     let mut next_request = Instant::now();
     loop {
         out.clear();
+        let mut receipt = None;
         tokio::select! {
             done = updated.recv() => {
                 let done = done.context("the reader stopped")?;
@@ -654,7 +679,13 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
                 continue;
             }
             next = next_outgoing(outgoing) => match next {
-                Outgoing::Message(message) => message.encode(&mut out),
+                Outgoing::Message(message, generation, ack) => {
+                    if ack.is_closed() || generation != shared.generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    message.encode(&mut out);
+                    receipt = Some(ack);
+                }
                 Outgoing::Refresh(refresh) => {
                     // A non-incremental request makes the server send the whole area. An update
                     // already in flight that happens to cover it also counts: a one-round-trip
@@ -671,6 +702,9 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
             }
         }
         wr.write_all(&out).await.context("writing to the server")?;
+        if let Some(ack) = receipt {
+            let _ = ack.send(());
+        }
     }
 }
 

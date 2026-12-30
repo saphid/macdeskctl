@@ -252,7 +252,7 @@ impl Peephole {
     }
 
     /// The input channel and the framebuffer pixel under each screen-space point, once connected.
-    async fn targets<const N: usize>(&self, points: [Point; N]) -> Res<(&Input, [(u16, u16); N])> {
+    async fn targets<const N: usize>(&self, points: [Point; N]) -> Res<(Input, [(u16, u16); N])> {
         let input = self.session.input().context("peephole is running --view-only, so input tools are disabled")?;
         self.session.ready(READY_WAIT).await?;
         let fb = self.session.framebuffer();
@@ -261,10 +261,11 @@ impl Peephole {
         for (out, point) in mapped.iter_mut().zip(points) {
             *out = space.to_framebuffer(point.x, point.y)?;
         }
-        Ok((input, mapped))
+        Ok((input.gesture(), mapped))
     }
 
     async fn screenshot_impl(&self, params: ScreenshotParams) -> Res<CallToolResult> {
+        let _busy = self.session.busy();
         self.session.ready(READY_WAIT).await?;
         let max_edge = params.max_edge.unwrap_or(self.max_edge);
         ensure!(MAX_EDGE_RANGE.contains(&max_edge), "max_edge must be between {} and {}", MAX_EDGE_RANGE.start(), MAX_EDGE_RANGE.end());
@@ -293,18 +294,19 @@ impl Peephole {
     }
 
     async fn screen_info_impl(&self) -> CallToolResult {
+        let _busy = self.session.busy();
         // Connects an idle session. When that fails, the state below says why.
         let _ = self.session.ready(READY_WAIT).await;
         let state = self.session.state();
-        let fb = self.session.framebuffer();
-        let space = self.space(&fb);
+        let (width, height) = self.session.framebuffer().reported_size();
+        let space = ScreenSpace::new(width, height, self.max_edge);
         let mut lines = vec![format!("state: {state}")];
         if let State::Connected(desktop) = &state {
             lines.push(format!("desktop: {:?}", desktop.name));
             lines.push(format!("auth: {}", security::name(desktop.security)));
         }
-        if fb.width() > 0 {
-            lines.push(format!("framebuffer: {}x{}", fb.width(), fb.height()));
+        if width > 0 {
+            lines.push(format!("framebuffer: {width}x{height}"));
             lines.push(format!("screen space: {}x{} (1 screen px = {:.3} framebuffer px)", space.width, space.height, space.scale));
         }
         let input = if self.session.input().is_some() { "enabled" } else { "disabled (--view-only)" };
@@ -313,6 +315,7 @@ impl Peephole {
     }
 
     async fn wait_impl(&self, params: WaitParams) -> Res<CallToolResult> {
+        let _busy = self.session.busy();
         self.session.ready(READY_WAIT).await?;
         let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
         let area = {
@@ -336,6 +339,7 @@ impl Peephole {
         let count = params.count.unwrap_or(1);
         ensure!((1..=3).contains(&count), "count must be 1, 2 or 3");
         let button = params.button.unwrap_or_default();
+        let _busy = self.session.busy();
         let (input, [(x, y)]) = self.targets([Point { x: params.x, y: params.y }]).await?;
         input.pointer(x, y, 0).await?;
         for i in 0..count {
@@ -350,6 +354,7 @@ impl Peephole {
     }
 
     async fn move_impl(&self, params: Point) -> Res<CallToolResult> {
+        let _busy = self.session.busy();
         let (input, [(x, y)]) = self.targets([params]).await?;
         input.pointer(x, y, 0).await?;
         Ok(done(format!("moved to ({}, {})", params.x, params.y)))
@@ -357,6 +362,7 @@ impl Peephole {
 
     async fn drag_impl(&self, params: DragParams) -> Res<CallToolResult> {
         let mask = params.button.unwrap_or_default().mask();
+        let _busy = self.session.busy();
         let (input, [from, to]) = self.targets([params.from, params.to]).await?;
         input.pointer(from.0, from.1, 0).await?;
         input.pointer(from.0, from.1, mask).await?;
@@ -375,6 +381,7 @@ impl Peephole {
             params.dx.unsigned_abs() <= MAX_SCROLL && params.dy.unsigned_abs() <= MAX_SCROLL,
             "scroll at most {MAX_SCROLL} notches at a time"
         );
+        let _busy = self.session.busy();
         let (input, [(x, y)]) = self.targets([Point { x: params.x, y: params.y }]).await?;
         let clicks = if self.session.ready(READY_WAIT).await?.apple { APPLE_WHEEL_CLICKS } else { 1 };
         input.pointer(x, y, 0).await?;
@@ -394,9 +401,10 @@ impl Peephole {
         ensure!(chars <= MAX_TEXT, "type at most {MAX_TEXT} characters at a time");
         // Parse everything before sending anything, so bad input never half-types.
         let strokes = text_strokes(&params.text)?;
+        let _busy = self.session.busy();
         let (input, []) = self.targets([]).await?;
         for pair in strokes.as_chunks::<2>().0 {
-            send_strokes(input, pair).await?;
+            send_strokes(&input, pair).await?;
             sleep(KEY_GAP).await;
         }
         Ok(done(format!("typed {chars} characters")))
@@ -404,8 +412,9 @@ impl Peephole {
 
     async fn key_impl(&self, params: KeyParams) -> Res<CallToolResult> {
         let combo = Combo::parse(&params.combo)?;
+        let _busy = self.session.busy();
         let (input, []) = self.targets([]).await?;
-        send_strokes(input, &combo.strokes()).await?;
+        send_strokes(&input, &combo.strokes()).await?;
         Ok(done(format!("pressed {}", params.combo.trim())))
     }
 }

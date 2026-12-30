@@ -437,3 +437,34 @@ fn e2e_fails_cleanly_without_a_host() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--host"));
 }
+
+#[tokio::test]
+async fn e2e_partial_typing_fails_and_never_crosses_reconnect() {
+    use support::mock::{self, Message, Screen};
+    use tokio::{io::AsyncWriteExt as _, net::TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = peephole(listener.local_addr().unwrap(), &[], &[]).await;
+    let peer = tokio::spawn(async move {
+        let screen = Screen { width: 32, height: 32, rgb: vec![0; 32 * 32 * 3] };
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock::accept(&mut stream, b"RFB 003.008\n", 32, 32).await.unwrap();
+            while let Ok(kind) = stream.read_u8().await {
+                match mock::read_message(&mut stream, kind).await.unwrap() {
+                    Message::Update { incremental: false, area } => stream.write_all(&screen.update(area)).await.unwrap(),
+                    Message::Input(_) => {
+                        assert_eq!(attempt, 0, "stale input reached a new connection");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    let result = app.call("type_text", json!({"text": "x".repeat(250)})).await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(text(&result).contains("partial"), "{}", text(&result));
+    app.ok("screenshot", json!({})).await;
+    app.finish().await;
+    timeout(WAIT, peer).await.unwrap().unwrap();
+}

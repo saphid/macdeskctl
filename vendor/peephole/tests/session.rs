@@ -130,6 +130,7 @@ async fn lets_go_of_the_server_after_a_longer_idle_and_reconnects_for_the_next_t
     session.ready(WAIT).await.unwrap();
     server.closed().await;
     assert_eq!(session.state(), State::Idle);
+    assert!(session.framebuffer().pixels().is_empty());
 
     server.paint(MARK, MARK_RGB);
     session.ready(WAIT).await.unwrap();

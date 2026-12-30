@@ -23,3 +23,9 @@ These checks used the MCP stdio interface directly. They did not exercise a fres
 - The existing Screen Sharing Keychain cache can outlive a vault change. Follow the [cache maintenance instructions](peephole/README.md#local-credentials) after password rotation. The review left service-account provisioning unchanged.
 - Peephole warns about the mode of the inherited anonymous pipe on macOS. The launcher passes the login by file descriptor without writing a named password file.
 - The CLI links against Homebrew LibVNCClient and libpng. These external packages are separate from the MIT-licensed Peephole source tree.
+
+## Council follow-up, 30 December 2026
+
+The upstream snapshot described above is the original baseline. The local fork now acknowledges socket writes, rejects stale gesture events and tests a dropped connection during typing. The bridge separates request intake from ordered delivery so cancellation and ping remain responsive. A write acknowledgement cannot confirm a GUI change. The network may deliver only part of an interrupted gesture.
+
+Setup now checks the cache recipe and artifact digests, records installed file hashes, and points agents from host facts to the target desktop skill. Use the separate environment-registration comparison and fresh-session routing cases described in [Fleet verification](peephole/README.md#fleet-verification).
