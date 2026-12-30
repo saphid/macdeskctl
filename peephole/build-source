@@ -4,11 +4,14 @@ set -euo pipefail
 umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+recipe=$(shasum -a 256 "$0" | cut -d" " -f1)
 cd "$tmp"
 cat > source.tar
-key=$(shasum -a 256 source.tar | cut -d' ' -f1)
+key=$({ echo "$recipe"; shasum -a 256 source.tar; } | shasum -a 256 | cut -d' ' -f1)
 dest="$HOME/Library/Caches/bookscreen/$key"
-if [[ -x "$dest/arm64" && -x "$dest/x86_64" && "${1:-}" != --rebuild ]]; then
+if [[ -x "$dest/arm64" && -x "$dest/x86_64" && "${1:-}" != --rebuild ]] &&
+    (cd "$dest" && [[ -f SHA256SUMS ]] && shasum -a 256 -c SHA256SUMS >/dev/null &&
+     [[ "$(shasum -a 256 arm64 x86_64)" = "$(cat SHA256SUMS)" ]]); then
   echo "$dest"
   exit
 fi
@@ -34,4 +37,5 @@ for arch in arm64 x86_64; do
   /usr/bin/lipo -verify_arch "$arch" "$dest/$arch.new"
   mv "$dest/$arch.new" "$dest/$arch"
 done
+(cd "$dest" && shasum -a 256 arm64 x86_64 > SHA256SUMS)
 echo "$dest"

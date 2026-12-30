@@ -1,6 +1,7 @@
 """Alternate two release clients through launch.exchange on a synthetic RFB desktop."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import ctypes
 import json
 from pathlib import Path
@@ -78,9 +79,16 @@ def connection(listener, data, change, applied, reconnect, connected=None):
 def proxy():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "peephole"))
     import launch
-    with launch.child(sys.argv[2:], env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-        for line in sys.stdin.buffer:
-            launch.exchange((child, None), line)
+
+    @contextlib.contextmanager
+    def loopback_server(target=None):
+        with launch.child(sys.argv[2:], env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            yield child, None
+
+    # Exercise the full discovery-to-live transition without login or a tunnel.
+    launch.server = loopback_server
+    launch.LOCAL = next(iter(launch.BOOKS))
+    launch.main(launch.LOCAL)
 
 
 def footprint(proxy_pid):
@@ -177,6 +185,8 @@ def editor():
 
 
 def run(before, after):
+    if Path(before).read_bytes() == Path(after).read_bytes():
+        raise ValueError("identical executables, check Cargo target directories")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -196,7 +206,7 @@ def run(before, after):
             reference = None
             for _ in range(5):
                 for binary in (before, after):
-                    if Path(binary).name == "render":
+                    if Path(binary).name == "screenshot_render":
                         if not rects:
                             continue
                         lines = "".join(" ".join(map(str, r))+"\n" for r in rects)
@@ -209,7 +219,7 @@ def run(before, after):
                             reference = results
                         assert reference == results
                     samples.setdefault(binary, []).append(times)
-            if label == "editor" and Path(after).name != "render":
+            if label == "editor" and Path(after).name != "screenshot_render":
                 assert measure(listener, data, before, True)[1] == measure(listener, data, after, True)[1]
             for binary, values in samples.items():
                 for phase, series in zip(["render"] if len(values[0]) == 1 else ["cold", "warm", "changed", "MiB"], zip(*values)):

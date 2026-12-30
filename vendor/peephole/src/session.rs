@@ -137,7 +137,7 @@ pub enum Change {
 /// What tools queue for the writer. One queue keeps a refresh behind the input it follows.
 #[derive(Debug)]
 enum Outgoing {
-    Message(ClientMessage),
+    Message(ClientMessage, u64, oneshot::Sender<()>),
     Refresh(Refresh),
 }
 
@@ -187,12 +187,19 @@ impl Drop for Busy<'_> {
 /// Sends input to the server. Only a session that is not view-only has one.
 #[derive(Debug, Clone)]
 pub struct Input {
+    generation: Arc<AtomicU64>,
+    bound: Option<u64>,
     tx: mpsc::Sender<Outgoing>,
     /// Input messages queued so far.
     sent: Arc<AtomicU64>,
 }
 
 impl Input {
+    /// Keep all events in a gesture on the same connection.
+    pub(crate) fn gesture(&self) -> Self {
+        Self { bound: Some(self.generation.load(Ordering::Acquire)), ..self.clone() }
+    }
+
     /// Moves the pointer to framebuffer pixel (`x`, `y`) with `buttons` held.
     ///
     /// # Errors
@@ -213,7 +220,10 @@ impl Input {
 
     async fn send(&self, message: ClientMessage) -> Void {
         self.sent.fetch_add(1, Ordering::AcqRel);
-        queue(&self.tx, Outgoing::Message(message)).await
+        let generation = self.bound.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
+        let (ack, written) = oneshot::channel();
+        queue(&self.tx, Outgoing::Message(message, generation, ack)).await?;
+        written.await.context("connection changed during input; delivery may be partial, inspect before retrying")
     }
 }
 
@@ -246,11 +256,15 @@ impl Session {
         let (state_tx, state) = watch::channel(State::Idle);
         let activity = Arc::new(watch::Sender::new(Activity::default()));
         let (outgoing, outgoing_rx) = mpsc::channel(256);
+        let generation = Arc::new(AtomicU64::new(0));
         let input = (!config.view_only).then(|| Input {
+            generation: generation.clone(),
+            bound: None,
             tx: outgoing.clone(),
             sent: Arc::default(),
         });
         let shared = Shared {
+            generation,
             framebuffer: framebuffer.clone(),
             frames: frames_tx,
             state: state_tx,
@@ -440,6 +454,7 @@ impl Session {
 
 /// What the background task publishes.
 struct Shared {
+    generation: Arc<AtomicU64>,
     framebuffer: Arc<Frame>,
     frames: watch::Sender<u64>,
     state: watch::Sender<State>,
@@ -460,7 +475,13 @@ struct CachedShot {
 #[derive(Default)]
 struct Frame {
     pixels: RwLock<Framebuffer>,
-    last: Mutex<Option<CachedShot>>,
+    cache: Mutex<RenderCache>,
+}
+
+#[derive(Default)]
+struct RenderCache {
+    connected: bool,
+    last: Option<CachedShot>,
 }
 
 impl Frame {
@@ -472,13 +493,18 @@ impl Frame {
         // Always lock pixels first. Invalidate before even a partial or failed update,
         // including DesktopSize and replacement on a new connection.
         let pixels = self.pixels.write().unwrap_or_else(PoisonError::into_inner);
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.cache.lock().unwrap_or_else(PoisonError::into_inner) = RenderCache { connected: true, last: None };
         pixels
+    }
+
+    fn disconnect(&self) {
+        // A blocking render can outlive the connection. Prevent it from refilling the slot.
+        *self.cache.lock().unwrap_or_else(PoisonError::into_inner) = RenderCache::default();
     }
 
     // The caller holds the pixel read lock through lookup, render and publication.
     fn shot(&self, fb: &Framebuffer, space: ScreenSpace, region: Option<Region>, max_edge: u32) -> Res<Arc<Shot>> {
-        if let Some(hit) = &*self.last.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Some(hit) = &self.cache.lock().unwrap_or_else(PoisonError::into_inner).last
             && hit.space == space && hit.region == region && hit.max_edge == max_edge
         {
             return Ok(hit.shot.clone());
@@ -490,7 +516,10 @@ impl Frame {
         }
         let shot = Arc::new(shot);
         if shot.png.capacity() <= MAX_CACHED_PNG {
-            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(CachedShot { space, region, max_edge, shot: shot.clone() });
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.connected {
+                cache.last = Some(CachedShot { space, region, max_edge, shot: shot.clone() });
+            }
         }
         Ok(shot)
     }
@@ -516,7 +545,9 @@ async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver
         }
         shared.state.send_replace(State::Connecting);
         let mut connected = false;
-        let error = match connection(&config, &shared, &mut outgoing, &mut connected).await {
+        let result = connection(&config, &shared, &mut outgoing, &mut connected).await;
+        shared.framebuffer.disconnect();
+        let error = match result {
             Ok(()) => {
                 info!(after = ?config.idle.disconnect, "disconnected: no tool has called");
                 continue;
@@ -606,7 +637,11 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
         .map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
-    *shared.framebuffer.write() = Framebuffer::new(width, height);
+    {
+        let mut fb = shared.framebuffer.write();
+        shared.generation.fetch_add(1, Ordering::AcqRel);
+        *fb = Framebuffer::new(width, height);
+    }
 
     let (rd, mut wr) = tcp.into_split();
     let mut out = Vec::with_capacity(64);
@@ -685,6 +720,7 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
     let mut next_request = Instant::now();
     loop {
         out.clear();
+        let mut receipt = None;
         tokio::select! {
             done = updated.recv() => {
                 let done = done.context("the reader stopped")?;
@@ -704,7 +740,13 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
                 continue;
             }
             next = next_outgoing(outgoing) => match next {
-                Outgoing::Message(message) => message.encode(&mut out),
+                Outgoing::Message(message, generation, ack) => {
+                    if ack.is_closed() || generation != shared.generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    message.encode(&mut out);
+                    receipt = Some(ack);
+                }
                 Outgoing::Refresh(refresh) => {
                     // A non-incremental request makes the server send the whole area. An update
                     // already in flight that happens to cover it also counts: a one-round-trip
@@ -721,6 +763,9 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
             }
         }
         wr.write_all(&out).await.context("writing to the server")?;
+        if let Some(ack) = receipt {
+            let _ = ack.send(());
+        }
     }
 }
 
@@ -747,6 +792,21 @@ mod unit {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn disconnect_releases_the_shot_and_blocks_late_publication() {
+        let frame = Frame::default();
+        *frame.write() = Framebuffer::new(32, 32);
+        let pixels = frame.read();
+        let capture = || frame.shot(&pixels, ScreenSpace::new(32, 32, 32), None, 32).unwrap();
+        let cached = Arc::downgrade(&capture());
+        assert!(cached.upgrade().is_some());
+        frame.disconnect();
+        assert!(cached.upgrade().is_none());
+        drop(capture());
+        assert!(frame.cache.lock().unwrap().last.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn oversized_render_is_not_retained() {
         let frame = Frame::default();
         let mut fb = Framebuffer::new(512, 512);
@@ -760,7 +820,7 @@ mod unit {
         *frame.write() = fb;
         let shot = frame.shot(&frame.read(), ScreenSpace::new(512, 512, 512), None, 512).unwrap();
         assert!(shot.png.len() > MAX_CACHED_PNG);
-        assert!(frame.last.lock().unwrap().is_none());
+        assert!(frame.cache.lock().unwrap().last.is_none());
     }
 
     #[test]
