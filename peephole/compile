@@ -5,6 +5,19 @@ opts=(-oBatchMode=yes -oStrictHostKeyChecking=yes)
 tree=$(git rev-parse HEAD:vendor/peephole)
 [[ $tree == 6e974074a21d81d64eb268064c9690f1f8815092 ]] || { echo "Unexpected Peephole tree" >&2; exit 1; }
 git diff --quiet HEAD -- vendor/peephole || { echo "Uncommitted vendor changes" >&2; exit 1; }
+# Apply Bookscreen's delta in a temporary index. The archive (and cache key)
+# includes the patch, while the upstream checkout and real index stay intact.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_INDEX_FILE="$tmp/index"
+git read-tree "$tree"
+git apply --cached peephole/idle.patch
+tree=$(git write-tree)
+[[ $tree == 20127bc3bd406df696c4370336f58bad99e7de4a ]] || { echo "Unexpected patched tree" >&2; exit 1; }
+if [[ ${1:-} == --archive ]]; then
+  git archive --mtime=2026-01-01T00:00:00Z "$tree"
+  exit
+fi
 script=$(ssh "${opts[@]}" corebook 'p=$(mktemp); cat > "$p" && echo "$p"' < peephole/build-source)
 [[ $script =~ ^/[a-zA-Z0-9_./-]+$ ]]
 git archive --mtime=2026-01-01T00:00:00Z "$tree" | ssh "${opts[@]}" corebook "trap 'rm -f $script' EXIT; /bin/bash $script"
