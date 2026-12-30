@@ -226,10 +226,29 @@ impl Input {
     }
 }
 
+/// Read and publish under the framebuffer lock, always taking that lock first. Watch
+/// notifications can coalesce, or a waiter can see a newer frame after waking.
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    revision: u64,
+    damage: Option<Rect>,
+}
+
+impl Frame {
+    fn advance(&mut self, damage: Option<Rect>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.damage = damage;
+    }
+
+    fn since(self, previous: u64) -> Option<Rect> {
+        if self.revision == previous.wrapping_add(1) { self.damage } else { None }
+    }
+}
+
 /// A handle on the background connection. Dropping it stops the connection.
 pub struct Session {
     framebuffer: Arc<RwLock<Framebuffer>>,
-    frames: watch::Receiver<u64>,
+    frames: watch::Receiver<Frame>,
     state: watch::Receiver<State>,
     activity: Arc<watch::Sender<Activity>>,
     /// Refreshes go here; input goes through `input`, on the same queue.
@@ -251,7 +270,7 @@ impl Session {
     #[must_use]
     pub fn spawn(config: SessionConfig) -> Self {
         let framebuffer = Arc::new(RwLock::new(Framebuffer::default()));
-        let (frames_tx, frames) = watch::channel(0);
+        let (frames_tx, frames) = watch::channel(Frame::default());
         let (state_tx, state) = watch::channel(State::Idle);
         let activity = Arc::new(watch::Sender::new(Activity::default()));
         let (outgoing, outgoing_rx) = mpsc::channel(256);
@@ -391,7 +410,10 @@ impl Session {
         let mut frames = self.frames.clone();
         // Mark the current frame seen before taking the baseline, so no frame slips between.
         frames.borrow_and_update();
-        let mut last = self.framebuffer().crop(&area)?;
+        let (mut last, mut revision) = {
+            let fb = self.framebuffer();
+            (fb.crop(&area)?, frames.borrow().revision)
+        };
         // When the region first and most recently changed, and whether a fresh copy has confirmed
         // the latest change is the last.
         let mut changes: Option<(Instant, Instant)> = None;
@@ -402,9 +424,10 @@ impl Session {
                 Ok(Err(_)) => bail!("the session has stopped"),
                 Ok(Ok(())) => {
                     let fb = self.framebuffer();
-                    if !fb.matches(&area, &last) {
-                        // After a resize the region may not fit; an empty baseline never matches.
-                        last = fb.crop(&area).unwrap_or_default();
+                    let frame = *frames.borrow();
+                    let damage = frame.since(revision);
+                    revision = frame.revision;
+                    if fb.update_crop(area, &mut last, damage) {
                         let now = Instant::now();
                         changes = Some(changes.map_or((now, now), |(first, _)| (first, now)));
                         verified = false;
@@ -445,11 +468,22 @@ impl Session {
 struct Shared {
     generation: Arc<AtomicU64>,
     framebuffer: Arc<RwLock<Framebuffer>>,
-    frames: watch::Sender<u64>,
+    frames: watch::Sender<Frame>,
     state: watch::Sender<State>,
     activity: Arc<watch::Sender<Activity>>,
     /// Refreshes on the wire, waiting for an update that covers them.
     refreshes: Mutex<Vec<Refresh>>,
+}
+
+impl Shared {
+    /// Reconnects and failed paints can replace pixels without a successful update.
+    /// Invalidate the revision under the write lock without waking waiters.
+    fn invalidate_frame(&self) {
+        self.frames.send_if_modified(|frame| {
+            frame.advance(None);
+            false
+        });
+    }
 }
 
 /// A poisoned lock means a reader panicked mid-paint; the pixels are still pixels, so carry on.
@@ -574,6 +608,7 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     {
         let mut fb = write(&shared.framebuffer);
         shared.generation.fetch_add(1, Ordering::AcqRel);
+        shared.invalidate_frame();
         *fb = Framebuffer::new(width, height);
     }
 
@@ -629,10 +664,14 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
         }
         let (applied, width, height) = {
             let mut fb = write(&shared.framebuffer);
-            let applied = reader.apply(&mut fb)?;
+            let applied = reader.apply(&mut fb).inspect_err(|_| shared.invalidate_frame())?;
+            let damage = match applied.damage.as_slice() {
+                [rect] if !applied.resized && rect.area() <= 512 * 512 => Some(*rect),
+                _ => None,
+            };
+            shared.frames.send_modify(|frame| frame.advance(damage));
             (applied, fb.width(), fb.height())
         };
-        shared.frames.send_modify(|frame| *frame += 1);
         {
             let mut refreshes = shared.refreshes.lock().unwrap_or_else(PoisonError::into_inner);
             for refresh in refreshes.extract_if(.., |r| r.done.is_closed() || r.area.is_covered_by(&applied.damage)) {
@@ -708,6 +747,57 @@ mod unit {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[tokio::test]
+    async fn coalesced_notifications_preserve_an_earlier_change_outside_the_last_destination() -> Void {
+        let (tx, frames) = watch::channel(Frame::default());
+        let session = Session {
+            framebuffer: Arc::new(RwLock::new(Framebuffer::new(2, 1))),
+            frames,
+            state: watch::channel(State::Idle).1,
+            activity: Arc::new(watch::Sender::new(Activity::default())),
+            outgoing: mpsc::channel(1).0,
+            input: None,
+            fresh: AtomicU64::default(),
+            task: tokio::spawn(async {}),
+        };
+        let left = Rect::new(0, 0, 1, 1);
+        let right = Rect::new(1, 0, 1, 1);
+        // Poll the wait through its baseline first, then paint twice without yielding.
+        let (result, painted) = tokio::join!(
+            biased;
+            session.wait_for_change(left, Duration::from_secs(1), Duration::ZERO),
+            async {
+                let mut fb = write(&session.framebuffer);
+                fb.fill(&left, [1; 3])?;
+                tx.send_modify(|frame| frame.advance(Some(left)));
+                fb.fill(&right, [2; 3])?;
+                tx.send_modify(|frame| frame.advance(Some(right)));
+                Void::Ok(())
+            },
+        );
+        painted?;
+        assert!(matches!(result?, Change::Settled { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_immediately_preceding_crop_can_use_damage() {
+        let mut frame = Frame::default();
+        let first = frame.revision;
+        frame.advance(Some(Rect::new(0, 0, 1, 1)));
+        let second = frame.revision;
+        let latest = Rect::new(1, 1, 1, 1);
+        frame.advance(Some(latest));
+        assert_eq!(frame.since(first), None);
+        assert_eq!(frame.since(second), Some(latest));
+        assert_eq!(frame.since(frame.revision), None);
+        let before_reset = frame.revision;
+        frame.advance(None);
+        assert_eq!(frame.since(before_reset), None);
+        frame.advance(Some(latest));
+        assert_eq!(frame.since(before_reset), None);
+    }
 
     #[test]
     fn backoff_doubles_up_to_a_cap() {

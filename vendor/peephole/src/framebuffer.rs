@@ -202,6 +202,37 @@ impl Framebuffer {
         Ok(out)
     }
 
+    /// Compare the exact pixels and advance a waiter's private crop. Only a known single
+    /// destination since that crop can rule out differences elsewhere.
+    pub(crate) fn update_crop(&self, area: Rect, pixels: &mut Vec<u8>, damage: Option<Rect>) -> bool {
+        let Some(d) = damage.filter(|_| self.check(&area).is_ok() && pixels.len() == area.area() * BYTES_PER_PIXEL) else {
+            if self.matches(&area, pixels) {
+                return false;
+            }
+            // After a resize an empty baseline never matches a nonempty region.
+            *pixels = self.crop(&area).unwrap_or_default();
+            return true;
+        };
+        if !area.intersects(&d) {
+            return false;
+        }
+        let x = area.x.max(d.x);
+        let width = area.right().min(d.right()) as usize - usize::from(x);
+        let len = width * BYTES_PER_PIXEL;
+        let mut changed = false;
+        for y in area.y.max(d.y)..(area.y + area.height).min(d.y + d.height) {
+            let src = self.offset(x, y);
+            let dst = (usize::from(y - area.y) * usize::from(area.width) + usize::from(x - area.x)) * BYTES_PER_PIXEL;
+            let current = &self.pixels[src..src + len];
+            let previous = &mut pixels[dst..dst + len];
+            if current != previous {
+                previous.copy_from_slice(current);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Whether `rect` still holds exactly `pixels` (as returned by [`Framebuffer::crop`]). A
     /// rectangle that no longer fits, after a resize, has changed, and so has one compared with a
     /// baseline of the wrong size.
@@ -237,6 +268,30 @@ mod unit {
 
     fn reds(fb: &Framebuffer) -> Vec<u8> {
         fb.pixels().as_chunks::<3>().0.iter().map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn incremental_crops_match_fresh_crops_after_clipping_copy_and_resize() {
+        let area = Rect::new(1, 1, 2, 2);
+        let mut fb = numbered();
+        let mut baseline = fb.crop(&area).unwrap();
+        for x in 0..3 {
+            for y in 0..2 {
+                let damage = Rect::new(x, y, 2, 2);
+                fb.copy_rect(0, 0, &damage).unwrap();
+                let expected = fb.crop(&area).unwrap();
+                let changed = baseline != expected;
+                assert_eq!(fb.update_crop(area, &mut baseline, Some(damage)), changed);
+                assert_eq!(baseline, expected);
+                assert!(!fb.update_crop(area, &mut baseline, Some(damage)));
+            }
+        }
+        let small = Framebuffer::new(1, 1);
+        assert!(small.update_crop(area, &mut baseline, None));
+        assert!(baseline.is_empty());
+        assert!(small.update_crop(area, &mut baseline, Some(small.bounds())));
+        assert!(fb.update_crop(area, &mut baseline, Some(small.bounds())));
+        assert_eq!(baseline, fb.crop(&area).unwrap());
     }
 
     #[test]
