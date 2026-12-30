@@ -128,6 +128,17 @@ def server(target=None):
         yield proc, tunnel
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate Peephole response field")
+    return fields
+
+
+def invalid_number(value):
+    raise ValueError("Invalid Peephole response number")
+
+
 def exchange(pair, request, send, replay=False, deadline=None):
     proc, tunnel = pair
     if tunnel and tunnel.poll() is not None:
@@ -145,10 +156,23 @@ def exchange(pair, request, send, replay=False, deadline=None):
                 line = proc.stdout.readline()
                 if not line:
                     raise RuntimeError("Peephole exited")
-                response = json.loads(line)
-                if response.get("id") == request["id"]:
+                if not line.endswith(b"\n") or line.find(b"\r", 0, len(line) - 2) >= 0:
+                    raise ValueError("Invalid Peephole frame")
+                response = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields,
+                                      parse_constant=invalid_number)
+                if not isinstance(response, dict):
+                    raise ValueError("Expected a Peephole object")
+                reply_id = response.get("id")
+                if reply_id is not None and type(reply_id) not in (int, str):
+                    raise ValueError("Invalid Peephole response ID")
+                if reply_id == request["id"]:
                     if replay and "error" in response:
                         raise RuntimeError("Initialization failed")
+                    # Only this unmodified result can reuse its complete wire frame.
+                    if (not replay and request.get("method") == "tools/call"
+                            and response.get("jsonrpc") == "2.0" and "error" not in response
+                            and isinstance(response.get("result"), dict)):
+                        return line
                     return response
                 if not replay:
                     send(response)
@@ -195,7 +219,11 @@ class Bridge:
 
     def send(self, message):
         with self.output:
-            print(json.dumps(message, separators=(",", ":")), flush=True)
+            if isinstance(message, bytes):
+                sys.stdout.buffer.write(message)
+                sys.stdout.buffer.flush()
+            else:
+                print(json.dumps(message, separators=(",", ":")), flush=True)
 
     def accept(self, message):
         method = message.get("method")
@@ -283,7 +311,7 @@ class Bridge:
                 try:
                     if not item.cancelled:
                         self.process(item)
-                except (OSError, ValueError, RuntimeError, sp.SubprocessError, TypeError) as error:
+                except (OSError, ValueError, RuntimeError, RecursionError, sp.SubprocessError, TypeError) as error:
                     self.reset()
                     if not item.cancelled and "id" in message:
                         if message.get("method") == "tools/call":
