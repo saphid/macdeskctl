@@ -41,7 +41,7 @@ def child(*args, **kwargs):
 
 
 @contextlib.contextmanager
-def route(target):
+def route(target, cancelled):
     if target == LOCAL:
         yield 5900, None
         return
@@ -56,10 +56,13 @@ def route(target):
                 if tunnel.poll() is not None:
                     raise RuntimeError("SSH forwarding failed")
                 if os.path.exists(control):
+                    if cancelled.is_set():
+                        raise RuntimeError("Tunnel setup cancelled")
                     sp.run(SSH + ["-S", control, "-O", "check", target],
                            check=True, timeout=3, stderr=sp.DEVNULL)
                     break
-                time.sleep(.08)
+                if cancelled.wait(.08):
+                    raise RuntimeError("Tunnel setup cancelled")
             else:
                 raise TimeoutError("SSH tunnel not ready")
             yield port, tunnel
@@ -102,13 +105,15 @@ def read_login(target):
 
 
 @contextlib.contextmanager
-def server(target=None):
+def server(target, cancelled):
     with contextlib.ExitStack() as stack:
-        port, tunnel = stack.enter_context(route(target)) if target else (1, None)
+        port, tunnel = stack.enter_context(route(target, cancelled)) if target else (1, None)
         args = [BIN, "--host", "127.0.0.1", "--port", str(port)]
         env = {}
         fds = ()
         if target:
+            if cancelled.is_set():
+                raise RuntimeError("Login cancelled")
             user, password = (v.encode() for v in read_login(target))
             for value in (user, password):
                 if not 0 < len(value) < 64 or any(b in value for b in (0, 10, 13)):
@@ -176,7 +181,7 @@ def error_response(request, target, error):
 class Request:
     def __init__(self, message):
         self.message = message
-        self.cancelled = False
+        self.cancelled = threading.Event()
         self.proc = None
         self.deadline = time.monotonic() + 100
 
@@ -217,7 +222,7 @@ class Bridge:
             with self.lock:
                 item = self.pending.get(message.get("params", {}).get("requestId"))
                 if item and item.message["method"] != "initialize":
-                    item.cancelled = True
+                    item.cancelled.set()
                     # Killing this disposable child also stops in-progress input.
                     # Some bytes may already have reached the Mac. Never replay.
                     if item.proc is not None:
@@ -238,9 +243,9 @@ class Bridge:
         self.pair = None
         self.connected = False
 
-    def connect(self, live):
+    def connect(self, live, item):
         self.reset()
-        self.pair = self.stack.enter_context(server(self.target if live else None))
+        self.pair = self.stack.enter_context(server(self.target if live else None, item.cancelled))
         self.connected = live
         for message in self.handshake:
             exchange(self.pair, message, self.send, replay=True)
@@ -250,15 +255,15 @@ class Bridge:
         method = request.get("method")
         live = method == "tools/call"
         if self.pair is None or (live and not self.connected):
-            self.connect(live)
+            self.connect(live, item)
         proc, tunnel = self.pair
         if tunnel and tunnel.poll() is not None:
             if live and request.get("params", {}).get("name") not in ("screenshot", "screen_info"):
                 raise RuntimeError("Lost connection before input")
-            self.connect(live)
+            self.connect(live, item)
             proc, _ = self.pair
         with self.lock:
-            if item.cancelled:
+            if item.cancelled.is_set():
                 return
             if time.monotonic() >= item.deadline:
                 raise TimeoutError()
@@ -270,7 +275,7 @@ class Bridge:
                 item.proc = None
         if method in ("initialize", "notifications/initialized"):
             self.handshake.append(request)
-        if response and not item.cancelled:
+        if response and not item.cancelled.is_set():
             if method == "tools/list":
                 for tool in response.get("result", {}).get("tools", []):
                     tool["description"] = f'{self.target} shared desktop. ' + tool.get("description", "")
@@ -281,11 +286,11 @@ class Bridge:
             while (item := self.queue.get()) is not None:
                 message = item.message
                 try:
-                    if not item.cancelled:
+                    if not item.cancelled.is_set():
                         self.process(item)
                 except (OSError, ValueError, RuntimeError, sp.SubprocessError, TypeError) as error:
                     self.reset()
-                    if not item.cancelled and "id" in message:
+                    if not item.cancelled.is_set() and "id" in message:
                         if message.get("method") == "tools/call":
                             self.send(error_response(message, self.target, error))
                         else:
@@ -319,7 +324,7 @@ def main(target):
         # EOF is a disconnect, not permission to finish the input queue.
         with bridge.lock:
             for item in bridge.pending.values():
-                item.cancelled = True
+                item.cancelled.set()
                 if item.proc:
                     item.proc.kill()
         bridge.queue.put(None)

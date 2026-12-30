@@ -20,7 +20,7 @@ class Session(unittest.TestCase):
         opened = []
 
         @contextlib.contextmanager
-        def server(target=None):
+        def server(target, cancelled):
             opened.append(target)
             yield Mock(), None
 
@@ -141,7 +141,7 @@ class Session(unittest.TestCase):
             bridge.accept(dict(method="tools/call", id=3, params=dict(name="screenshot")))
             bridge.queue.put(None)
             bridge.run()
-        self.assertEqual([c.args for c in server.call_args_list], [(None,), ("corebook",)])
+        self.assertEqual([c.args[0] for c in server.call_args_list], [None, "corebook"])
         self.assertEqual(len(replies), 3)
 
     def test_eof_stops_active_wait_and_discards_queued_click(self):
