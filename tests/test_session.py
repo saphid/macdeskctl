@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "peephole"))
@@ -19,10 +21,9 @@ class Session(unittest.TestCase):
         @contextlib.contextmanager
         def server(target=None):
             opened.append(target)
-            yield target
+            yield Mock(), None
 
-        def exchange(target, line, emit=True):
-            request = json.loads(line)
+        def exchange(pair, request, send, **kwargs):
             if request["method"] == "tools/call":
                 calls.append(request["id"])
                 if request["id"] == 2:
@@ -41,7 +42,7 @@ class Session(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             launch.main("relaybook")
         self.assertEqual(calls, [2, 3])
-        self.assertEqual(opened, [None, "relaybook", None, "relaybook"])
+        self.assertEqual(opened, [None, "relaybook", "relaybook"])
         self.assertNotIn("sensitive diagnostic", output.getvalue())
         self.assertTrue(json.loads(output.getvalue())["result"]["isError"])
 
@@ -88,3 +89,54 @@ class Session(unittest.TestCase):
         self.assertTrue(replies[3]["isError"])
         self.assertIn("items.json", replies[3]["content"][0]["text"])
         self.assertEqual(replies[2], replies[4])
+
+    def test_cancel_queued_and_active_while_ping_is_responsive(self):
+        bridge = launch.Bridge("corebook")
+        started, stop = threading.Event(), threading.Event()
+        calls, responses = [], []
+        proc = Mock()
+        proc.kill.side_effect = stop.set
+        bridge.send = responses.append
+
+        def hold(pair, request, send, **kwargs):
+            calls.append(request["id"])
+            started.set()
+            if not stop.wait(3):
+                raise AssertionError("Cancellation timed out")
+            raise BrokenPipeError()
+
+        with patch.object(launch, "server", return_value=contextlib.nullcontext((proc, None))), \
+                patch.object(launch, "exchange", hold):
+            worker = threading.Thread(target=bridge.run)
+            worker.start()
+            try:
+                bridge.accept(dict(method="tools/call", id=1, params=dict(name="wait_for_change")))
+                self.assertTrue(started.wait(2))
+                bridge.accept(dict(method="tools/call", id=2, params=dict(name="click")))
+                bridge.accept(dict(method="notifications/cancelled", params=dict(requestId=2)))
+                bridge.accept(dict(method="ping", id=3))
+                self.assertEqual(responses, [dict(id=3, result={}, jsonrpc="2.0")])
+                bridge.accept(dict(method="notifications/cancelled", params=dict(requestId=1)))
+                self.assertTrue(stop.wait(1))
+            finally:
+                bridge.queue.put(None)
+                worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(responses), 1)
+
+    def test_dead_tunnel_recovers_for_list_then_reconnect(self):
+        bridge = launch.Bridge("corebook")
+        bridge.pair = Mock(), Mock()
+        bridge.connected = True
+        replies = []
+        bridge.send = replies.append
+        with patch.object(launch, "server", side_effect=lambda *a: contextlib.nullcontext((Mock(), None))) as server, \
+                patch.object(launch, "exchange", return_value={"result": {"tools": []}}):
+            bridge.accept(dict(method="ping", id=1))
+            bridge.accept(dict(method="tools/list", id=2))
+            bridge.accept(dict(method="tools/call", id=3, params=dict(name="screenshot")))
+            bridge.queue.put(None)
+            bridge.run()
+        self.assertEqual([c.args for c in server.call_args_list], [(None,), ("corebook",)])
+        self.assertEqual(len(replies), 3)

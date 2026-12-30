@@ -24,11 +24,13 @@ cache=$(./compile)
 [[ $cache =~ ^/Users/[a-zA-Z0-9._-]+/Library/Caches/bookscreen/[a-f0-9]{64}$ ]]
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
-cp ../book_config.py launch.py peephole-book SKILL.md keychain.py doctor.py seed verify.py op-agent "$staging/"
+cp ../book_config.py launch.py peephole-book SKILL.md keychain.py doctor.py seed verify.py op-agent fleet.py routing.md "$staging/"
+ssh "${opts[@]}" corebook "cat $cache/SHA256SUMS" > "$staging/SHA256SUMS"
 for arch in arm64 x86_64; do
   ssh "${opts[@]}" corebook "cat $cache/$arch" > "$staging/$arch"
   /usr/bin/lipo -verify_arch "$arch" "$staging/$arch"
 done
+(cd "$staging" && shasum -a 256 -c SHA256SUMS)
 deploy='set -eu
 umask 077
 dest="$HOME/.local/share/peephole"
@@ -50,13 +52,17 @@ for file in peephole launch.py; do
   mv "$dest/$file.new" "$dest/$file"
 done
 install -m 700 peephole-book "$HOME/.local/bin/peephole-book"
-install -m 600 SKILL.md "$HOME/.agents/skills/peephole/SKILL.md"'
+install -m 600 SKILL.md "$HOME/.agents/skills/peephole/SKILL.md"
+/usr/bin/python3 fleet.py --install-route
+cd "$dest"
+/usr/bin/python3 -c "import doctor,json; print(json.dumps(doctor.hashes(doctor.files())))" > installed.json.new
+mv installed.json.new installed.json'
 for host in "${hosts[@]}"; do
   arch=$(on_book "$host" uname -m)
   [[ $arch = arm64 || $arch = x86_64 ]]
   cp "$staging/$arch" "$staging/peephole"
   echo "$host ($arch)"
   COPYFILE_DISABLE=1 tar -C "$staging" -cf - peephole launch.py peephole-book SKILL.md \
-    keychain.py doctor.py seed verify.py op-agent book_config.py | on_book "$host" "$deploy"
+    keychain.py doctor.py seed verify.py op-agent fleet.py routing.md book_config.py | on_book "$host" "$deploy"
   on_book "$host" '"$HOME/.local/bin/peephole-book" doctor'
 done

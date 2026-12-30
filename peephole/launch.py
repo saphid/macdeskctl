@@ -4,6 +4,8 @@ import keychain
 import json
 import os
 from pathlib import Path
+import queue
+import threading
 import signal
 import socket
 import subprocess as sp
@@ -126,23 +128,33 @@ def server(target=None):
         yield proc, tunnel
 
 
-def exchange(pair, line, emit=True):
+def exchange(pair, request, send, replay=False, deadline=None):
     proc, tunnel = pair
     if tunnel and tunnel.poll() is not None:
         raise RuntimeError("SSH connection closed")
-    request = json.loads(line)
-    proc.stdin.write(line)
-    proc.stdin.flush()
-    if "id" in request and "method" in request:
-        while True:
-            response = proc.stdout.readline()
-            if not response:
-                raise RuntimeError("Peephole exited")
-            if emit:
-                sys.stdout.buffer.write(response)
-                sys.stdout.buffer.flush()
-            if json.loads(response).get("id") == request["id"]:
-                return
+    remaining = 10 if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError()
+    timer = threading.Timer(remaining, proc.kill)
+    timer.start()
+    try:
+        proc.stdin.write(json.dumps(request).encode() + b"\n")
+        proc.stdin.flush()
+        if "id" in request:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("Peephole exited")
+                response = json.loads(line)
+                if response.get("id") == request["id"]:
+                    if replay and "error" in response:
+                        raise RuntimeError("Initialization failed")
+                    return response
+                if not replay:
+                    send(response)
+    finally:
+        timer.cancel()
+        timer.join()
 
 
 def error_response(request, target, error):
@@ -159,38 +171,145 @@ def error_response(request, target, error):
         "isError": True, "content": [{"type": "text", "text": text}]}}
 
 
+# A single writer preserves gesture order. The reader remains available for
+# cancellation and ping even while the child is waiting for a frame.
+class Request:
+    def __init__(self, message):
+        self.message = message
+        self.cancelled = False
+        self.proc = None
+        self.deadline = time.monotonic() + 100
+
+
+class Bridge:
+    def __init__(self, target):
+        self.target = target
+        self.pending = {}
+        self.lock = threading.Lock()
+        self.output = threading.Lock()
+        self.queue = queue.Queue()
+        self.handshake = []
+        self.stack = contextlib.ExitStack()
+        self.pair = None
+        self.connected = False
+
+    def send(self, message):
+        with self.output:
+            print(json.dumps(message, separators=(",", ":")), flush=True)
+
+    def accept(self, message):
+        method = message.get("method")
+        if method == "ping" and "id" in message:
+            self.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+            return
+        if method == "notifications/cancelled":
+            with self.lock:
+                item = self.pending.get(message.get("params", {}).get("requestId"))
+                if item and item.message["method"] != "initialize":
+                    item.cancelled = True
+                    # Killing this disposable child also stops in-progress input.
+                    # Some bytes may already have reached the Mac. Never replay.
+                    if item.proc is not None:
+                        item.proc.kill()
+            return
+        item = Request(message)
+        if "id" in message:
+            with self.lock:
+                self.pending[message["id"]] = item
+        self.queue.put(item)
+
+    def reset(self):
+        self.stack.close()
+        self.pair = None
+        self.connected = False
+
+    def connect(self, live):
+        self.reset()
+        self.pair = self.stack.enter_context(server(self.target if live else None))
+        self.connected = live
+        for message in self.handshake:
+            exchange(self.pair, message, self.send, replay=True)
+
+    def process(self, item):
+        request = item.message
+        method = request.get("method")
+        live = method == "tools/call"
+        if self.pair is None or (live and not self.connected):
+            self.connect(live)
+        proc, tunnel = self.pair
+        if tunnel and tunnel.poll() is not None:
+            if live and request.get("params", {}).get("name") not in ("screenshot", "screen_info"):
+                raise RuntimeError("Lost connection before input")
+            self.connect(live)
+            proc, _ = self.pair
+        with self.lock:
+            if item.cancelled:
+                return
+            if time.monotonic() >= item.deadline:
+                raise TimeoutError()
+            item.proc = proc
+        try:
+            response = exchange(self.pair, request, self.send, deadline=item.deadline)
+        finally:
+            with self.lock:
+                item.proc = None
+        if method in ("initialize", "notifications/initialized"):
+            self.handshake.append(request)
+        if response and not item.cancelled:
+            if method == "tools/list":
+                for tool in response.get("result", {}).get("tools", []):
+                    tool["description"] = f'{self.target} shared desktop. ' + tool.get("description", "")
+            self.send(response)
+
+    def run(self):
+        try:
+            while (item := self.queue.get()) is not None:
+                message = item.message
+                try:
+                    if not item.cancelled:
+                        self.process(item)
+                except (OSError, ValueError, RuntimeError, sp.SubprocessError, TypeError) as error:
+                    self.reset()
+                    if not item.cancelled and "id" in message:
+                        if message.get("method") == "tools/call":
+                            self.send(error_response(message, self.target, error))
+                        else:
+                            self.send({"jsonrpc": "2.0", "id": message["id"],
+                                       "error": {"code": -32603, "message": "Peephole unavailable"}})
+                finally:
+                    with self.lock:
+                        if "id" in message:
+                            self.pending.pop(message["id"], None)
+        finally:
+            self.reset()
+
+
 def main(target):
     if target not in BOOKS or LOCAL not in BOOKS:
         raise SystemExit("unknown Book")
-    with contextlib.ExitStack() as stack:
-        pair = stack.enter_context(server())
-        handshake = []
-        connected = False
+    bridge = Bridge(target)
+    thread = threading.Thread(target=bridge.run)
+    thread.start()
+    try:
         for line in sys.stdin.buffer:
-            request = json.loads(line)
-            method = request.get("method")
-            if method in ("initialize", "notifications/initialized"):
-                handshake.append(line)
-            if method != "tools/call":
-                exchange(pair, line)
-                continue
             try:
-                if not connected:
-                    stack.close()
-                    pair = stack.enter_context(server(target))
-                    for message in handshake:
-                        exchange(pair, message, emit=False)
-                    connected = True
-                exchange(pair, line)
-            except (OSError, ValueError, RuntimeError, sp.SubprocessError, TypeError) as error:
-                # Restore discovery, but never resend an action whose outcome is unknown.
-                stack.close()
-                connected = False
-                if "id" in request:
-                    print(json.dumps(error_response(request, target, error)), flush=True)
-                pair = stack.enter_context(server())
-                for message in handshake:
-                    exchange(pair, message, emit=False)
+                message = json.loads(line)
+                if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+                    continue
+                bridge.accept(message)
+            except (ValueError, TypeError, AttributeError):
+                bridge.send({"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32700, "message": "Invalid MCP request"}})
+    except SystemExit:
+        with bridge.lock:
+            for item in bridge.pending.values():
+                item.cancelled = True
+                if item.proc:
+                    item.proc.kill()
+        raise
+    finally:
+        bridge.queue.put(None)
+        thread.join()
 
 
 if __name__ == "__main__":

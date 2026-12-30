@@ -28,6 +28,6 @@ Run `python3 -m unittest discover -s tests` without credentials or a desktop con
 
 ## Ownership and provenance
 
-Bookscreen, the launcher, deployment scripts and integration tests are maintained here. [Peephole v0.1.0](https://github.com/twitchax/peephole/tree/bf017f61186b1313f569f15078e6d53ff094396e) is Aaron Roney's work, distributed under the [MIT license](vendor/peephole/LICENSE). The full upstream tree is preserved unchanged. The source tree ID is checked by `peephole/compile`. Updating it requires reviewing the new upstream revision, replacing the snapshot, and updating the expected tree and version checks together.
+Bookscreen, the launcher, deployment scripts and integration tests are maintained here. [Peephole v0.1.0](https://github.com/twitchax/peephole/tree/bf017f61186b1313f569f15078e6d53ff094396e) is Aaron Roney's work, distributed under the [MIT license](vendor/peephole/LICENSE). Commit 178aa1e preserves the unmodified upstream snapshot. Our local changes bind each gesture to one connection and wait for the socket writer before reporting input. Preserve these changes when updating upstream. The source tree ID is checked by `peephole/compile`. Updating it requires reviewing the new upstream revision, replacing the snapshot, and updating the expected tree and version checks together.
 
 The [review](REVIEW.md) describes the fixes and remaining limitations. For a local installation check run `~/.local/bin/peephole-book doctor`.
