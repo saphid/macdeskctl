@@ -22,6 +22,8 @@ def main():
             issues.append(f"Missing executable {file}")
     if not (home / ".agents/skills/peephole/SKILL.md").is_file():
         issues.append("Peephole skill is missing")
+    if not (root / "discovery.json").is_file():
+        issues.append("Missing discovery snapshot")
     if not issues:
         try:
             result = subprocess.run([root / "peephole", "-V"], check=True,

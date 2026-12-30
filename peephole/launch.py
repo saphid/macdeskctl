@@ -1,5 +1,6 @@
 """Run Peephole on the calling Mac. Only open the credential and tunnel on tools/call."""
 import contextlib
+import io
 import keychain
 import json
 import os
@@ -159,19 +160,42 @@ def error_response(request, target, error):
         "isError": True, "content": [{"type": "text", "text": text}]}}
 
 
-def main(target):
+def resume(fd, pid, count):
+    # Drain before waiting. A failed writer must never leave a truncated action.
+    with os.fdopen(fd, "rb") as pipe:
+        pending = io.BytesIO(pipe.read())
+    if os.waitpid(pid, 0)[1]:
+        raise RuntimeError("Incomplete discovery handoff")
+    handshake = [pending.readline() for _ in range(count)]
+
+    def lines():
+        for line in pending:
+            if not line.endswith(b"\n"):
+                line += sys.stdin.buffer.readline()
+            yield line
+        yield from sys.stdin.buffer
+
+    return handshake, lines()
+
+
+def main(target, handoff=None):
     if target not in BOOKS or LOCAL not in BOOKS:
         raise SystemExit("unknown Book")
     with contextlib.ExitStack() as stack:
-        pair = stack.enter_context(server())
-        handshake = []
+        handshake, lines = handoff or ([], sys.stdin.buffer)
+        unopened = object()
+        pair = unopened
         connected = False
-        for line in sys.stdin.buffer:
+        for line in lines:
             request = json.loads(line)
             method = request.get("method")
-            if method in ("initialize", "notifications/initialized"):
-                handshake.append(line)
             if method != "tools/call":
+                if pair is unopened:
+                    pair = stack.enter_context(server())
+                    for message in handshake:
+                        exchange(pair, message, emit=False)
+                if method in ("initialize", "notifications/initialized"):
+                    handshake.append(line)
                 exchange(pair, line)
                 continue
             try:
@@ -198,4 +222,5 @@ if __name__ == "__main__":
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
-    main(sys.argv[1])
+    handoff = resume(*map(int, sys.argv[2:])) if len(sys.argv) == 5 else None
+    main(sys.argv[1], handoff)
