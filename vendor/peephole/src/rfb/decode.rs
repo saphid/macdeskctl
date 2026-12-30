@@ -366,7 +366,14 @@ fn apply_tile(fb: &mut Framebuffer, tile: Rect, bytes: &mut Bytes<'_>) -> Void {
             }
         }
         // One colour.
-        1 => fb.fill(&tile, bytes.cpixel()?)?,
+        1 => {
+            let line = [bytes.cpixel()?; TILE as usize];
+            fb.check(&tile)?;
+            let src = &line.as_flattened()[..usize::from(tile.width) * BYTES_PER_PIXEL];
+            for row in tile.y..tile.y + tile.height {
+                fb.span_mut(tile.x, row, tile.width).copy_from_slice(src);
+            }
+        }
         // Packed palette: 1, 2 or 4 bits per index, each row padded to a whole byte.
         2..=16 => {
             let palette = bytes.palette(usize::from(subencoding))?;
@@ -522,6 +529,39 @@ mod unit {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("outside"), "{error:#}");
+    }
+
+    #[test]
+    fn zrle_solid_tiles_clip_each_colour_to_its_own_rows() {
+        let mut fb = Framebuffer::new(68, 69);
+        let mut expected = Framebuffer::new(68, 69);
+        let rect = Rect::new(1, 2, 65, 65);
+        let mut tiles = Vec::new();
+        for (tile, rgb) in [
+            (Rect::new(1, 2, 64, 64), [1, 2, 3]),
+            (Rect::new(65, 2, 1, 64), [4, 5, 6]),
+            (Rect::new(1, 66, 64, 1), [7, 8, 9]),
+            (Rect::new(65, 66, 1, 1), [10, 11, 12]),
+        ] {
+            tiles.push(1);
+            tiles.extend(rgb);
+            expected.fill(&tile, rgb).unwrap();
+        }
+        apply_zrle(&mut fb, rect, &tiles).unwrap();
+        assert_eq!(fb.pixels(), expected.pixels());
+    }
+
+    #[test]
+    fn zrle_solid_rejects_invalid_input_before_painting_the_tile() {
+        let mut fb = Framebuffer::new(2, 2);
+        let bounds = fb.bounds();
+        assert!(apply_zrle(&mut fb, bounds, &[1, 2, 3]).is_err());
+        assert!(apply_zrle(&mut fb, Rect::new(1, 0, 2, 2), &[1, 2, 3, 4]).is_err());
+        for empty in [Rect::new(2, 0, 0, 2), Rect::new(0, 2, 2, 0)] {
+            apply_zrle(&mut fb, empty, &[]).unwrap();
+            assert!(apply_zrle(&mut fb, empty, &[1, 2, 3, 4]).is_err());
+        }
+        assert_eq!(fb.pixels(), &[0; 12]);
     }
 
     #[tokio::test]
