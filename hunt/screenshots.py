@@ -12,7 +12,7 @@ import struct
 import subprocess
 import sys
 import time
-from threading import Event
+from queue import Queue
 
 WIRE = [
     b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}\n',
@@ -22,13 +22,13 @@ WIRE = [
 W, H = 3456, 2234
 
 
-def serve(listener, data, change, applied, reconnect, connected, resize, resized):
-    connection(listener, data, change, applied, reconnect)
-    if reconnect is not None:
-        connection(listener, bytes(len(data)), resize, resized, None, connected)
+def serve(listener, data, commands, acks, lifecycle):
+    connection(listener, data, commands, acks)
+    if lifecycle:
+        connection(listener, bytes(len(data)), commands, acks)
 
 
-def connection(listener, data, change, applied, reconnect, connected=None):
+def connection(listener, data, commands, acks):
     with listener.accept()[0] as conn:
         conn.settimeout(10)
         with conn.makefile("rb") as reader:
@@ -47,33 +47,21 @@ def connection(listener, data, change, applied, reconnect, connected=None):
             assert reader.read(10) == struct.pack(">BBHHHH", 3, 0, 0, 0, W, H)
             conn.sendall(struct.pack(">BBHHHHHi", 0, 0, 1, 0, 0, W, H, 0))
             conn.sendall(data)
-            changed = False
+            expected = struct.pack(">BBHHHH", 3, 1, 0, 0, W, H)
             while True:
-                request = reader.read(10)
-                if not request:
-                    break
-                if connected is not None and changed:
-                    assert request == struct.pack(">BBHHHH", 3, 0, 0, 0, 800, 600)
-                    applied.set()
-                    assert not reader.read(1)
-                    break
-                assert request[:2] == b"\3\1"
-                if changed:
-                    applied.set()
-                    if reconnect is not None:
-                        assert reconnect.wait(10)
-                        return
-                elif connected is not None:
-                    connected.set()
-                    assert change.wait(10)
+                # The next request acknowledges the update was applied under the write lock.
+                assert reader.read(10) == expected
+                acks.put(True)
+                command = commands.get(timeout=10)
+                if command is None:
+                    return
+                if command == "resize":
                     conn.sendall(struct.pack(">BBHHHHHi", 0, 0, 1, 0, 0, 800, 600, -223))
-                    changed = True
-                elif change.wait(10):
-                    conn.sendall(struct.pack(">BBHHHHHi", 0, 0, 1, 0, 0, 128, 128, 0))
-                    conn.sendall(b"\xff\0\0\0" * 128**2)
-                    changed = True
+                    expected = struct.pack(">BBHHHH", 3, 0, 0, 0, 800, 600)
                 else:
-                    raise TimeoutError("no change requested")
+                    x, y, w, h, rgb = command
+                    conn.sendall(struct.pack(">BBHHHHHi", 0, 0, 1, x, y, w, h, 0))
+                    conn.sendall(bytes([*rgb, 0]) * (w*h))
 
 
 def proxy():
@@ -100,12 +88,15 @@ def footprint(proxy_pid):
     return info[9] / 1048576
 
 
-def measure(listener, data, binary, lifecycle=False):
-    change, applied = Event(), Event()
-    reconnect = Event() if lifecycle else None
-    connected, resize, resized = Event(), Event(), Event()
+def measure(listener, data, binary, lifecycle=False, mixed=False):
+    commands, acks = Queue(), Queue()
     workers = ThreadPoolExecutor(1)
-    server = workers.submit(serve, listener, data, change, applied, reconnect, connected, resize, resized)
+    server = workers.submit(serve, listener, data, commands, acks, lifecycle)
+
+    def update(command):
+        commands.put(command)
+        acks.get(timeout=10)
+
     cmd = [sys.executable, __file__, "proxy", binary, "--host", "127.0.0.1",
            "--port", str(listener.getsockname()[1]), "--view-only"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}) as p:
@@ -133,12 +124,12 @@ def measure(listener, data, binary, lifecycle=False):
                 return elapsed
 
             cold = call()
+            acks.get(timeout=10)
             warm = statistics.median(call() for _ in range(4))
             assert struct.unpack(">II", results[0][0][16:24]) == (1568, 1014)
             assert all(item == results[0] for item in results)
             mib = footprint(p.pid)
-            change.set()
-            assert applied.wait(10)
+            update((0, 0, 128, 128, (255, 0, 0)))
             changed = call()
             assert results[-1][0] != results[0][0]
             call(max_edge=640)
@@ -148,19 +139,37 @@ def measure(listener, data, binary, lifecycle=False):
             assert results[-1][0] != results[-2][0]
             if lifecycle:
                 call()
-                reconnect.set()
-                assert connected.wait(10)
+                update(None)
                 call()
                 assert results[-1][0] != results[-2][0]
-                resize.set()
-                assert resized.wait(10)
+                update("resize")
                 call()
                 assert struct.unpack(">II", results[-1][0][16:24]) == (800, 600)
-            return (cold, warm, changed, mib), results
+            times = [cold, warm, changed, mib]
+            if mixed:
+                # Cursor, selection, edits, then an open panel. Half the calls repeat.
+                call()
+                elapsed = []
+                for patch, repeats in [
+                    ((832, 320, 5, 28, (240, 240, 240)), 1),
+                    ((720, 400, 580, 32, (60, 100, 160)), 0),
+                    ((720, 400, 580, 32, (32, 35, 42)), 2),
+                    ((744, 407, 116, 19, (104, 176, 137)), 0),
+                    ((882, 407, 230, 19, (186, 199, 220)), 1),
+                    ((2010, 220, 950, 1200, (66, 74, 90)), 2),
+                ]:
+                    update(patch)
+                    elapsed.append(call())
+                    assert results[-1][0] != results[-2][0]
+                    for _ in range(repeats):
+                        elapsed.append(call())
+                        assert results[-1] == results[-2]
+                times.append(statistics.mean(elapsed))
+            return times, results
         finally:
-            change.set()
             p.stdin.close()
             p.wait(timeout=5)
+            commands.put(None)
             workers.shutdown()
             server.result()
             assert p.returncode == 0
@@ -214,7 +223,7 @@ def run(before, after):
                         assert micro.stdout == reference[0][0]
                         times = [statistics.median(map(float, micro.stderr.splitlines()))]
                     else:
-                        times, results = measure(listener, data, binary)
+                        times, results = measure(listener, data, binary, mixed=label == "editor")
                         if reference is None:
                             reference = results
                         assert reference == results
@@ -222,7 +231,7 @@ def run(before, after):
             if label == "editor" and Path(after).name != "screenshot_render":
                 assert measure(listener, data, before, True)[1] == measure(listener, data, after, True)[1]
             for binary, values in samples.items():
-                for phase, series in zip(["render"] if len(values[0]) == 1 else ["cold", "warm", "changed", "MiB"], zip(*values)):
+                for phase, series in zip(["render"] if len(values[0]) == 1 else ["cold", "warm", "changed", "MiB", "mixed"], zip(*values)):
                     print(label, len(reference[0][0]), binary, phase, round(statistics.median(series), 3),
                           [round(ms, 3) for ms in series], flush=True)
     print("All responses validated, zero errors")

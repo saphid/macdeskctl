@@ -15,7 +15,7 @@ use std::{
     fmt,
     pin::pin,
     sync::{
-        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, PoisonError, RwLockReadGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -41,7 +41,10 @@ use crate::rfb::{
     AuthError, ClientMessage, MessageReader, PixelFormat, ServerMessage, Version, handshake,
     proto::{encoding, security},
 };
-use crate::screenshot::{Region, ScreenSpace, Shot, render};
+use crate::screenshot::{Region, ScreenSpace, Shot};
+
+mod frame;
+use frame::{Frame, write};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -313,12 +316,9 @@ impl Session {
 
     pub(crate) async fn screenshot(&self, space_edge: u32, region: Option<Region>, max_edge: u32) -> Res<(Arc<Shot>, ScreenSpace, (u16, u16))> {
         let frame = self.framebuffer.clone();
-        self.inspect(move |fb| {
-            let space = ScreenSpace::new(fb.width(), fb.height(), space_edge);
-            let shot = frame.shot(fb, space, region, max_edge)?;
-            Ok((shot, space, (fb.width(), fb.height())))
-        })
-        .await?
+        tokio::task::spawn_blocking(move || frame.screenshot(space_edge, region, max_edge))
+            .await
+            .context("the screenshot task failed")?
     }
 
     /// Waits up to `wait` for a connection with a current frame, connecting an idle session.
@@ -463,68 +463,6 @@ struct Shared {
     refreshes: Mutex<Vec<Refresh>>,
 }
 
-const MAX_CACHED_PNG: usize = 512 * 1024;
-
-struct CachedShot {
-    space: ScreenSpace,
-    region: Option<Region>,
-    max_edge: u32,
-    shot: Arc<Shot>,
-}
-
-#[derive(Default)]
-struct Frame {
-    pixels: RwLock<Framebuffer>,
-    cache: Mutex<RenderCache>,
-}
-
-#[derive(Default)]
-struct RenderCache {
-    connected: bool,
-    last: Option<CachedShot>,
-}
-
-impl Frame {
-    fn read(&self) -> RwLockReadGuard<'_, Framebuffer> {
-        self.pixels.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn write(&self) -> RwLockWriteGuard<'_, Framebuffer> {
-        // Always lock pixels first. Invalidate before even a partial or failed update,
-        // including DesktopSize and replacement on a new connection.
-        let pixels = self.pixels.write().unwrap_or_else(PoisonError::into_inner);
-        *self.cache.lock().unwrap_or_else(PoisonError::into_inner) = RenderCache { connected: true, last: None };
-        pixels
-    }
-
-    fn disconnect(&self) {
-        // A blocking render can outlive the connection. Prevent it from refilling the slot.
-        *self.cache.lock().unwrap_or_else(PoisonError::into_inner) = RenderCache::default();
-    }
-
-    // The caller holds the pixel read lock through lookup, render and publication.
-    fn shot(&self, fb: &Framebuffer, space: ScreenSpace, region: Option<Region>, max_edge: u32) -> Res<Arc<Shot>> {
-        if let Some(hit) = &self.cache.lock().unwrap_or_else(PoisonError::into_inner).last
-            && hit.space == space && hit.region == region && hit.max_edge == max_edge
-        {
-            return Ok(hit.shot.clone());
-        }
-        let mut shot = render(fb, &space, region, max_edge)?;
-        if shot.png.len() <= MAX_CACHED_PNG {
-            // The encoder reserves a quarter of the uncompressed image even for flat colours.
-            shot.png.shrink_to_fit();
-        }
-        let shot = Arc::new(shot);
-        if shot.png.capacity() <= MAX_CACHED_PNG {
-            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if cache.connected {
-                cache.last = Some(CachedShot { space, region, max_edge, shot: shot.clone() });
-            }
-        }
-        Ok(shot)
-    }
-}
-
 /// 0.5 s, doubling to 30 s.
 fn backoff(failures: u32) -> Duration {
     (Duration::from_millis(500) * 2u32.saturating_pow(failures.min(6))).min(MAX_BACKOFF)
@@ -638,7 +576,7 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
     {
-        let mut fb = shared.framebuffer.write();
+        let mut fb = write(&shared.framebuffer);
         shared.generation.fetch_add(1, Ordering::AcqRel);
         *fb = Framebuffer::new(width, height);
     }
@@ -694,7 +632,7 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
             continue;
         }
         let (applied, width, height) = {
-            let mut fb = shared.framebuffer.write();
+            let mut fb = write(&shared.framebuffer);
             let applied = reader.apply(&mut fb)?;
             (applied, fb.width(), fb.height())
         };
@@ -774,54 +712,6 @@ mod unit {
     use pretty_assertions::assert_eq;
 
     use super::*;
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn same_render_is_shared_only_until_a_write() {
-        let frame = Frame::default();
-        *frame.write() = Framebuffer::new(32, 32);
-        let capture = |edge| frame.shot(&frame.read(), ScreenSpace::new(32, 32, 32), None, edge).unwrap();
-        let first = capture(32);
-        assert!(Arc::ptr_eq(&first, &capture(32)));
-        assert_eq!(capture(16).width, 16);
-        let second = capture(32);
-        assert!(!Arc::ptr_eq(&first, &second));
-        frame.write().fill(&Rect::new(0, 0, 1, 1), [255; 3]).unwrap();
-        assert_ne!(second.png, capture(32).png);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn disconnect_releases_the_shot_and_blocks_late_publication() {
-        let frame = Frame::default();
-        *frame.write() = Framebuffer::new(32, 32);
-        let pixels = frame.read();
-        let capture = || frame.shot(&pixels, ScreenSpace::new(32, 32, 32), None, 32).unwrap();
-        let cached = Arc::downgrade(&capture());
-        assert!(cached.upgrade().is_some());
-        frame.disconnect();
-        assert!(cached.upgrade().is_none());
-        drop(capture());
-        assert!(frame.cache.lock().unwrap().last.is_none());
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn oversized_render_is_not_retained() {
-        let frame = Frame::default();
-        let mut fb = Framebuffer::new(512, 512);
-        let mut seed = 1_u32;
-        for y in 0..512 {
-            for byte in fb.span_mut(0, y, 512) {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                *byte = seed.to_be_bytes()[0];
-            }
-        }
-        *frame.write() = fb;
-        let shot = frame.shot(&frame.read(), ScreenSpace::new(512, 512, 512), None, 512).unwrap();
-        assert!(shot.png.len() > MAX_CACHED_PNG);
-        assert!(frame.cache.lock().unwrap().last.is_none());
-    }
 
     #[test]
     fn backoff_doubles_up_to_a_cap() {

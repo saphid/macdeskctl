@@ -468,3 +468,17 @@ async fn e2e_partial_typing_fails_and_never_crosses_reconnect() {
     app.finish().await;
     timeout(WAIT, peer).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn e2e_screenshot_after_idle_uses_the_reconnected_screen() {
+    let server = VideoServer::start(WIDTH, HEIGHT).await;
+    let app = peephole(server.addr, &["--idle-pause", "1", "--idle-disconnect", "1"], &[]).await;
+    let first = image(&app.ok("screenshot", json!({})).await);
+    assert_eq!(pixel(&first, 40, 40), [0; 3]);
+    server.closed().await;
+    server.paint(Rect::new(40, 40, 1, 1), [12, 34, 56]);
+    let second = image(&app.ok("screenshot", json!({})).await);
+    assert_eq!(server.connections(), 2);
+    assert_eq!(pixel(&second, 40, 40), [12, 34, 56]);
+    app.finish().await;
+}
