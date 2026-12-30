@@ -189,11 +189,16 @@ impl MessageReader {
         let start = self.arena.len();
         self.arena.reserve(rect.area() * BYTES_PER_PIXEL);
         // Row by row, so the wire buffer stays one row long even for a full-screen rectangle.
-        self.wire.resize(usize::from(rect.width) * WIRE_PIXEL, 0);
+        let width = usize::from(rect.width);
+        self.wire.resize(width * WIRE_PIXEL, 0);
         for _ in 0..rect.height {
             r.read_exact(&mut self.wire).await.context("reading Raw pixels")?;
-            for pixel in self.wire.as_chunks::<WIRE_PIXEL>().0 {
-                self.arena.extend_from_slice(&pixel[..BYTES_PER_PIXEL]);
+            // Grow once per complete row so the inner loop only converts RGBX to RGB.
+            let offset = self.arena.len();
+            self.arena.resize(offset + width * BYTES_PER_PIXEL, 0);
+            let row = &mut self.arena[offset..];
+            for (rgb, pixel) in row.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut().zip(self.wire.as_chunks::<WIRE_PIXEL>().0) {
+                rgb.copy_from_slice(&pixel[..BYTES_PER_PIXEL]);
             }
         }
         self.ops.push(Op::Pixels { rect, start });
@@ -473,6 +478,24 @@ mod unit {
         assert_eq!(pixel(&fb, 2, 1), [4, 5, 6]);
         assert_eq!(pixel(&fb, 0, 1), [0, 0, 0]);
         assert_eq!(applied.damage, [Rect::new(1, 1, 2, 1)]);
+    }
+
+    #[tokio::test]
+    async fn raw_requires_complete_rows_before_painting_an_odd_width_update() {
+        let mut fb = Framebuffer::new(5, 2);
+        let mut reader = MessageReader::new();
+        let rect = Rect::new(1, 0, 3, 2);
+        let payload = (1..=6).flat_map(|i| [i, 7, 8, 99]).collect();
+        let bytes = update(&[(rect, encoding::RAW, payload)]);
+        for missing in [1, 12, 13] {
+            assert!(read_and_apply(&mut reader, &mut fb, &bytes[..bytes.len() - missing]).await.is_err());
+            assert_eq!(fb.pixels(), &[0; 30]);
+        }
+        let applied = read_and_apply(&mut reader, &mut fb, &bytes).await.unwrap();
+        assert_eq!(applied.damage, [rect]);
+        let black = [0; 3];
+        let expected = [black, [1, 7, 8], [2, 7, 8], [3, 7, 8], black, black, [4, 7, 8], [5, 7, 8], [6, 7, 8], black];
+        assert_eq!(fb.pixels(), expected.as_flattened());
     }
 
     #[tokio::test]
