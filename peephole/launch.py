@@ -1,5 +1,6 @@
 """Run Peephole on the calling Mac. Only open the credential and tunnel on tools/call."""
 import contextlib
+import io
 import keychain
 import json
 import os
@@ -299,14 +300,31 @@ class Bridge:
             self.reset()
 
 
-def main(target):
+def resume(fd, count):
+    # The native launcher closes the writer before exec.
+    with os.fdopen(fd, "rb") as pipe:
+        pending = io.BytesIO(pipe.read())
+    handshake = [json.loads(pending.readline()) for _ in range(count)]
+
+    def lines():
+        for line in pending:
+            if not line.endswith(b"\n"):
+                line += sys.stdin.buffer.readline()
+            yield line
+        yield from sys.stdin.buffer
+
+    return handshake, lines()
+
+
+def main(target, handoff=None):
     if target not in BOOKS or LOCAL not in BOOKS:
         raise SystemExit("unknown Book")
     bridge = Bridge(target)
+    bridge.handshake, lines = handoff or ([], sys.stdin.buffer)
     thread = threading.Thread(target=bridge.run)
     thread.start()
     try:
-        for line in sys.stdin.buffer:
+        for line in lines:
             try:
                 message = json.loads(line)
                 if not isinstance(message, dict) or not isinstance(message.get("method"), str):
@@ -331,4 +349,5 @@ if __name__ == "__main__":
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
-    main(sys.argv[1])
+    handoff = resume(*map(int, sys.argv[2:])) if len(sys.argv) == 4 else None
+    main(sys.argv[1], handoff)

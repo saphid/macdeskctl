@@ -2,9 +2,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 opts=(-oBatchMode=yes -oStrictHostKeyChecking=yes)
+git diff --quiet HEAD -- peephole/discovery || { echo "Uncommitted discovery changes" >&2; exit 1; }
+# Package the verified runtime tree, including any pinned build-time patches.
+# Reading vendor/peephole from HEAD here would silently discard those patches.
+build_archive() {
+  local runtime shim vendor launcher bundle
+  runtime=$1
+  shim=$(git rev-parse HEAD:peephole/discovery)
+  vendor=$(printf '040000 tree %s\tpeephole\n' "$runtime" | git mktree)
+  launcher=$(printf '040000 tree %s\tdiscovery\n' "$shim" | git mktree)
+  bundle=$(printf '040000 tree %s\tpeephole\n040000 tree %s\tvendor\n' "$launcher" "$vendor" | git mktree)
+  git archive --mtime=2026-01-01T00:00:00Z "$bundle"
+}
 tree=$(git rev-parse HEAD:vendor/peephole)
 [[ $tree == 6ed4687b2986068c0bed0adda5284f80ed5eba04 ]] || { echo "Unexpected Peephole tree" >&2; exit 1; }
 git diff --quiet HEAD -- vendor/peephole || { echo "Uncommitted vendor changes" >&2; exit 1; }
 script=$(ssh "${opts[@]}" corebook 'p=$(mktemp); cat > "$p" && echo "$p"' < peephole/build-source)
 [[ $script =~ ^/[a-zA-Z0-9_./-]+$ ]]
-git archive --mtime=2026-01-01T00:00:00Z "$tree" | ssh "${opts[@]}" corebook "trap 'rm -f $script' EXIT; /bin/bash $script"
+build_archive "$tree" | ssh "${opts[@]}" corebook "trap 'rm -f $script' EXIT; /bin/bash $script"

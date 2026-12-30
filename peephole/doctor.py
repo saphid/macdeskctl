@@ -20,6 +20,8 @@ def files(staged=False):
     if staged:
         paths["launcher"] = root / "peephole-book"
         paths["skill"] = root / "SKILL.md"
+    else:
+        paths["discovery.json"] = root / "discovery.json"
     return paths
 
 

@@ -51,6 +51,21 @@ class Session(unittest.TestCase):
         self.assertNotIn("sensitive diagnostic", output.getvalue())
         self.assertTrue(json.loads(output.getvalue())["result"]["isError"])
 
+    def test_first_call_after_handoff(self):
+        replay = [dict(method="initialize", id=0), dict(method="notifications/initialized")]
+        action = dict(method="tools/call", id=1)
+        pair = Mock(), None
+        bridge = launch.Bridge("relaybook")
+        bridge.handshake = replay
+        with patch.object(launch, "server", return_value=contextlib.nullcontext(pair)) as server, \
+                patch.object(launch, "exchange", return_value=None) as exchange:
+            bridge.accept(action)
+            bridge.queue.put(None)
+            bridge.run()
+        server.assert_called_once_with("relaybook")
+        self.assertEqual([(c.args[1], c.kwargs.get("replay", False)) for c in exchange.call_args_list],
+                         [(replay[0], True), (replay[1], True), (action, False)])
+
     def test_vault_refusal_does_not_fall_back(self):
         with patch.object(launch, "LOCAL", "corebook"), \
                 patch.object(launch, "configured_items", return_value={"relaybook": "a"*26}), \

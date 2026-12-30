@@ -11,3 +11,4 @@ __pycache__/
 items.json
 /peephole/peephole
 /peephole/peephole-x86_64
+/peephole/discovery/target/

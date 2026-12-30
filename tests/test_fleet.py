@@ -57,13 +57,17 @@ class Fleet(unittest.TestCase):
             key = digest((digest(fixture.read_bytes())+"\n"+digest(b"source")+"  source.tar\n").encode())
             cache = root/"Library/Caches/bookscreen"/key
             cache.mkdir(parents=True)
-            for arch in ("arm64", "x86_64"):
+            artifacts = ("arm64", "x86_64", "discovery-arm64", "discovery-x86_64")
+            for arch in artifacts:
                 (cache/arch).write_bytes(b"ok")
                 (cache/arch).chmod(0o700)
-            (cache/"SHA256SUMS").write_text("".join(digest(b"ok")+"  "+a+"\n" for a in ("arm64","x86_64")))
+            (cache/"SHA256SUMS").write_text("".join(digest(b"ok")+"  "+a+"\n" for a in artifacts))
             self.assertEqual(run(), 0)
             (cache/"arm64").write_bytes(b"bad")
             self.assertEqual(run(), 77)
             (cache/"arm64").write_bytes(b"ok")
+            (cache/"discovery-arm64").write_bytes(b"bad")
+            self.assertEqual(run(), 77)
+            (cache/"discovery-arm64").write_bytes(b"ok")
             fixture.write_text(fixture.read_text()+"# recipe change\n")
             self.assertEqual(run(), 77)
