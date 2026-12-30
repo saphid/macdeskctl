@@ -80,6 +80,11 @@ fn main() -> io::Result<()> {
         return Err(python.exec());
     }
     let mut snapshot: Value = serde_json::from_slice(&fs::read(root.join("discovery.json"))?)?;
+    // Match Bridge.process when the client selects among multiple Books.
+    for tool in snapshot["tools/list"]["tools"].as_array_mut().unwrap() {
+        let description = tool["description"].as_str().unwrap_or_default();
+        tool["description"] = json!(format!("{} shared desktop. {}", args[0], description));
+    }
     // Own stdin directly so there is only one read-ahead buffer to transfer.
     let mut input = BufReader::new(unsafe { fs::File::from_raw_fd(libc::STDIN_FILENO) });
     let mut prefix = Vec::new();
@@ -89,7 +94,8 @@ fn main() -> io::Result<()> {
         if input.read_until(b'\n', &mut prefix)? == 0 {
             return Ok(());
         }
-        let request: Value = serde_json::from_slice(&prefix[offset..])?;
+        // Delegate malformed input to the bridge for its normal JSON-RPC errors.
+        let request: Value = serde_json::from_slice(&prefix[offset..]).unwrap_or(Value::Null);
         let method = request["method"].as_str().unwrap_or_default();
         let id = &request["id"];
         let params = &request["params"];
@@ -110,14 +116,15 @@ fn main() -> io::Result<()> {
                 phase = 1;
             }
             (1, "notifications/initialized", Some("2.0"))
-                if request.get("id").is_none() && (params.is_null() || params.is_object()) =>
+                if request.get("id").is_none()
+                    && (request.get("params").is_none() || params.is_object()) =>
             {
                 phase = 2;
                 continue;
             }
             (2, "tools/list" | "ping", Some("2.0"))
                 if valid_id
-                    && (params.is_null()
+                    && (request.get("params").is_none()
                         || params.as_object().is_some_and(|p| {
                             p.iter().all(|(key, value)| {
                                 (key == "_meta" && value.is_object())

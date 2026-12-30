@@ -4,11 +4,14 @@ set -euo pipefail
 umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+recipe=$(shasum -a 256 "$0" | cut -d" " -f1)
 cd "$tmp"
 cat > source.tar
-key=$(shasum -a 256 source.tar | cut -d' ' -f1)
+key=$({ echo "$recipe"; shasum -a 256 source.tar; } | shasum -a 256 | cut -d' ' -f1)
 dest="$HOME/Library/Caches/bookscreen/$key"
-if [[ -x "$dest/arm64" && -x "$dest/x86_64" && -x "$dest/discovery-arm64" && -x "$dest/discovery-x86_64" && "${1:-}" != --rebuild ]]; then
+if [[ -x "$dest/arm64" && -x "$dest/x86_64" && -x "$dest/discovery-arm64" && -x "$dest/discovery-x86_64" && "${1:-}" != --rebuild ]] &&
+    (cd "$dest" && [[ -f SHA256SUMS ]] && shasum -a 256 -c SHA256SUMS >/dev/null &&
+     [[ "$(shasum -a 256 arm64 x86_64 discovery-arm64 discovery-x86_64)" = "$(cat SHA256SUMS)" ]]); then
   echo "$dest"
   exit
 fi
@@ -23,7 +26,7 @@ echo '217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8  rustup-i
 chmod +x rustup-init
 ./rustup-init -y --no-modify-path --profile minimal --default-toolchain "$channel" --target x86_64-apple-darwin >&2
 cd src/vendor/peephole
-export CARGO_BUILD_JOBS=2
+export CARGO_BUILD_JOBS=1
 cargo test --locked --quiet >&2
 CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --quiet --locked --release \
   --target aarch64-apple-darwin --target x86_64-apple-darwin
@@ -41,4 +44,5 @@ for arch in arm64 x86_64; do
   /usr/bin/lipo -verify_arch "$arch" "$dest/$arch.new"
   mv "$dest/$arch.new" "$dest/$arch"
 done
+(cd "$dest" && shasum -a 256 arm64 x86_64 discovery-arm64 discovery-x86_64 > SHA256SUMS)
 echo "$dest"

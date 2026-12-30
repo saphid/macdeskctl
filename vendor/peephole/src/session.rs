@@ -136,7 +136,7 @@ pub enum Change {
 /// What tools queue for the writer. One queue keeps a refresh behind the input it follows.
 #[derive(Debug)]
 enum Outgoing {
-    Message(ClientMessage),
+    Message(ClientMessage, u64, oneshot::Sender<()>),
     Refresh(Refresh),
 }
 
@@ -186,12 +186,19 @@ impl Drop for Busy<'_> {
 /// Sends input to the server. Only a session that is not view-only has one.
 #[derive(Debug, Clone)]
 pub struct Input {
+    generation: Arc<AtomicU64>,
+    bound: Option<u64>,
     tx: mpsc::Sender<Outgoing>,
     /// Input messages queued so far.
     sent: Arc<AtomicU64>,
 }
 
 impl Input {
+    /// Keep all events in a gesture on the same connection.
+    pub(crate) fn gesture(&self) -> Self {
+        Self { bound: Some(self.generation.load(Ordering::Acquire)), ..self.clone() }
+    }
+
     /// Moves the pointer to framebuffer pixel (`x`, `y`) with `buttons` held.
     ///
     /// # Errors
@@ -212,7 +219,10 @@ impl Input {
 
     async fn send(&self, message: ClientMessage) -> Void {
         self.sent.fetch_add(1, Ordering::AcqRel);
-        queue(&self.tx, Outgoing::Message(message)).await
+        let generation = self.bound.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
+        let (ack, written) = oneshot::channel();
+        queue(&self.tx, Outgoing::Message(message, generation, ack)).await?;
+        written.await.context("connection changed during input; delivery may be partial, inspect before retrying")
     }
 }
 
@@ -245,11 +255,15 @@ impl Session {
         let (state_tx, state) = watch::channel(State::Idle);
         let activity = Arc::new(watch::Sender::new(Activity::default()));
         let (outgoing, outgoing_rx) = mpsc::channel(256);
+        let generation = Arc::new(AtomicU64::new(0));
         let input = (!config.view_only).then(|| Input {
+            generation: generation.clone(),
+            bound: None,
             tx: outgoing.clone(),
             sent: Arc::default(),
         });
         let shared = Shared {
+            generation,
             framebuffer: framebuffer.clone(),
             frames: frames_tx,
             state: state_tx,
@@ -429,6 +443,7 @@ impl Session {
 
 /// What the background task publishes.
 struct Shared {
+    generation: Arc<AtomicU64>,
     framebuffer: Arc<RwLock<Framebuffer>>,
     frames: watch::Sender<u64>,
     state: watch::Sender<State>,
@@ -556,7 +571,11 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
         .map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
-    *write(&shared.framebuffer) = Framebuffer::new(width, height);
+    {
+        let mut fb = write(&shared.framebuffer);
+        shared.generation.fetch_add(1, Ordering::AcqRel);
+        *fb = Framebuffer::new(width, height);
+    }
 
     let (rd, mut wr) = tcp.into_split();
     let mut out = Vec::with_capacity(64);
@@ -635,6 +654,7 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
     let mut next_request = Instant::now();
     loop {
         out.clear();
+        let mut receipt = None;
         tokio::select! {
             done = updated.recv() => {
                 let done = done.context("the reader stopped")?;
@@ -654,7 +674,13 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
                 continue;
             }
             next = next_outgoing(outgoing) => match next {
-                Outgoing::Message(message) => message.encode(&mut out),
+                Outgoing::Message(message, generation, ack) => {
+                    if ack.is_closed() || generation != shared.generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    message.encode(&mut out);
+                    receipt = Some(ack);
+                }
                 Outgoing::Refresh(refresh) => {
                     // A non-incremental request makes the server send the whole area. An update
                     // already in flight that happens to cover it also counts: a one-round-trip
@@ -671,6 +697,9 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
             }
         }
         wr.write_all(&out).await.context("writing to the server")?;
+        if let Some(ack) = receipt {
+            let _ = ack.send(());
+        }
     }
 }
 

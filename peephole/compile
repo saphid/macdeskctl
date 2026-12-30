@@ -15,7 +15,7 @@ build_archive() {
   git archive --mtime=2026-01-01T00:00:00Z "$bundle"
 }
 tree=$(git rev-parse HEAD:vendor/peephole)
-[[ $tree == 6e974074a21d81d64eb268064c9690f1f8815092 ]] || { echo "Unexpected Peephole tree" >&2; exit 1; }
+[[ $tree == 6ed4687b2986068c0bed0adda5284f80ed5eba04 ]] || { echo "Unexpected Peephole tree" >&2; exit 1; }
 git diff --quiet HEAD -- vendor/peephole || { echo "Uncommitted vendor changes" >&2; exit 1; }
 script=$(ssh "${opts[@]}" corebook 'p=$(mktemp); cat > "$p" && echo "$p"' < peephole/build-source)
 [[ $script =~ ^/[a-zA-Z0-9_./-]+$ ]]

@@ -24,13 +24,16 @@ cache=$(./compile)
 [[ $cache =~ ^/Users/[a-zA-Z0-9._-]+/Library/Caches/bookscreen/[a-f0-9]{64}$ ]]
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
-cp snapshot.py ../book_config.py launch.py SKILL.md keychain.py doctor.py seed verify.py op-agent "$staging/"
+cp ../book_config.py launch.py snapshot.py SKILL.md keychain.py doctor.py seed verify.py op-agent fleet.py routing.md "$staging/"
+ssh "${opts[@]}" corebook "cat $cache/SHA256SUMS" > "$staging/SHA256SUMS"
 for arch in arm64 x86_64; do
   for file in "$arch" "discovery-$arch"; do
     ssh "${opts[@]}" corebook "cat $cache/$file" > "$staging/$file"
     /usr/bin/lipo -verify_arch "$arch" "$staging/$file"
   done
 done
+(cd "$staging" && shasum -a 256 -c SHA256SUMS &&
+  [[ "$(shasum -a 256 arm64 x86_64 discovery-arm64 discovery-x86_64)" = "$(cat SHA256SUMS)" ]])
 deploy='set -eu
 umask 077
 dest="$HOME/.local/share/peephole"
@@ -39,29 +42,32 @@ tmp=$(mktemp -d)
 trap "rm -rf \"$tmp\"" EXIT
 cd "$tmp"
 tar -xf -
-chmod 700 peephole discovery
-/usr/bin/python3 snapshot.py ./peephole > discovery.json
+chmod 700 peephole peephole-book
+/usr/bin/python3 snapshot.py ./peephole installed.json
 ./peephole -V | grep -Fx "peephole 0.1.0"
 /usr/bin/python3 -c "import launch; launch.configured_items()"
 if [ ! -e "$HOME/.local/bin/op-agent" ] && [ "$(/bin/hostname -s)" != forgebook ]; then
   install -m 700 op-agent "$HOME/.local/bin/op-agent"
 fi
 install -m 700 seed "$dest/"
-install -m 600 verify.py keychain.py doctor.py book_config.py "$dest/"
-for file in peephole launch.py discovery.json; do
+install -m 600 discovery.json verify.py keychain.py doctor.py book_config.py "$dest/"
+for file in peephole launch.py; do
   install -m 700 "$file" "$dest/$file.new"
   mv "$dest/$file.new" "$dest/$file"
 done
-install -m 700 discovery "$HOME/.local/bin/peephole-book.new"
+install -m 700 peephole-book "$HOME/.local/bin/peephole-book.new"
 mv "$HOME/.local/bin/peephole-book.new" "$HOME/.local/bin/peephole-book"
-install -m 600 SKILL.md "$HOME/.agents/skills/peephole/SKILL.md"'
+install -m 600 SKILL.md "$HOME/.agents/skills/peephole/SKILL.md"
+/usr/bin/python3 fleet.py --install-route
+install -m 600 installed.json "$dest/"'
 for host in "${hosts[@]}"; do
   arch=$(on_book "$host" uname -m)
   [[ $arch = arm64 || $arch = x86_64 ]]
+  cp "$staging/discovery-$arch" "$staging/peephole-book"
   cp "$staging/$arch" "$staging/peephole"
-  cp "$staging/discovery-$arch" "$staging/discovery"
+  (cd "$staging" && /usr/bin/python3 -c "import doctor,json; print(json.dumps(doctor.release(),sort_keys=True))" > installed.json)
   echo "$host ($arch)"
-  COPYFILE_DISABLE=1 tar -C "$staging" -cf - peephole discovery snapshot.py launch.py SKILL.md \
-    keychain.py doctor.py seed verify.py op-agent book_config.py | on_book "$host" "$deploy"
+  COPYFILE_DISABLE=1 tar -C "$staging" -cf - peephole snapshot.py launch.py peephole-book SKILL.md \
+    keychain.py doctor.py seed verify.py op-agent fleet.py routing.md book_config.py installed.json | on_book "$host" "$deploy"
   on_book "$host" '"$HOME/.local/bin/peephole-book" doctor'
 done

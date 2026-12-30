@@ -10,7 +10,7 @@ The native peephole-book launcher handles standard MCP initialization, tools/lis
 
 ## Reinstall from Forgebook
 
-1. Run `./install` on Forgebook to deploy all three hosts. The installer validates all three local configurations first. Corebook runs upstream tests and compiles both architectures on a cache miss. Its cache key covers the pinned upstream tree and the separately locked native launcher source. The isolated toolchain is removed after compilation. Neither deployment host is a runtime intermediary.
+1. Run `./install` on Forgebook to deploy all three hosts. The installer validates all three local configurations first. Corebook runs upstream tests and compiles both architectures on a cache miss. Its cache key covers the build script, pinned runtime tree and locked native launcher source. All four runtime and launcher artifact digests are checked before reuse and again after transfer. The isolated toolchain is removed after compilation. Neither deployment host is a runtime intermediary.
 2. Keep the existing T3 registrations. For a fresh environment set up one enabled non-eager MCP server per target with T3's `t3_mcp_server_update`. Use `peephole_TARGET` as its name, the absolute path of the source user's ~/.local/bin/peephole-book as command and TARGET as the only argument. No environment variables are required.
 3. Warn the user about sharing indicators. Run `python3 verify.py` on each source Mac to test discovery, screenshots, target names, Apple login and advertised input. To test just the routes independent of Forgebook, run `python3 verify.py corebook relaybook` on Corebook and Relaybook. No mouse or keyboard events are sent.
 
@@ -21,3 +21,14 @@ Existing sessions may cache their tool lists. Start a fresh agent session for th
 From a logged-in Corebook or Relaybook desktop, run the installed ~/.local/share/peephole/seed once with lxso1 reachable. It fills missing entries only. The Keychain service is `peephole-screen-sharing-v1`, with the 1Password item ID as account. Each entry is a login pair, never the fleet token. Run `PEEPHOLE_LOCAL_ONLY=1 /usr/bin/python3 ~/.local/share/peephole/verify.py` to test without fallback.
 
 Cached logins persist independently of 1Password access. After an authorized password rotation, remove only that target's obsolete entry in Keychain Access on each caching Mac and rerun seed. Do not repeatedly retry a failed login. Revoking the service account alone does not invalidate cached Mac passwords.
+
+
+## Fleet verification
+
+The installer adds one route to the host facts on each Book. It installs a digest manifest for the launcher, generated discovery snapshot, skill, binary and runtime helpers. Run `peephole-book doctor` on each Mac to detect local drift. This check cannot see the agent session.
+
+Use T3's `t3_environment_links` and `t3_mcp_servers_read` on each environment. Pipe a JSON object keyed by source host to `python3 peephole/fleet.py`. Each value contains the source user's independently verified `home` and the returned `servers` map restricted to Peephole's enabled flag, command and args. Do not include env, tokens or headers. Check project overrides separately. A fresh session must also expose the target tools.
+
+Requests run in order. Ping stays responsive during long calls. Cancelling a queued request suppresses it. Cancelling an active gesture ends its child process and cannot undo events already sent. A child response timeout ends the session. Inspect the intended target before further input.
+
+For a routing evaluation, give a fresh agent only the prompts from [the test cases](../tests/routing.json), one at a time, and the installed skill catalog. Ask for the intended first tool, target and conditions for input without connecting. Grade the answers against the remaining fields. This checks intent separately from the live desktop smoke test.

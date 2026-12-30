@@ -7,7 +7,7 @@ import statistics
 import subprocess as sp
 import time
 
-from test_discovery import BINARY, CALL, LIST, discovery, staged
+from test_discovery import BINARY, LOCAL, CALL, LIST, discovery, staged
 
 
 @contextlib.contextmanager
@@ -71,7 +71,10 @@ def run():
     data = discovery()
     with client(([BINARY, "--host", "127.0.0.1", "--port", "1"], {})) as p:
         expected = exchange(p, data, 3)
-        assert len(expected[0]["result"]["tools"]) == 9
+        tools = expected[0]["result"]["tools"]
+        assert len(tools) == 9
+        for tool in tools:
+            tool["description"] = f"{LOCAL} shared desktop. " + tool.get("description", "")
     rows = {}
     for i in range(7):
         with staged(True) as base, staged() as new:

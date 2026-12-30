@@ -252,7 +252,7 @@ impl Peephole {
     }
 
     /// The input channel and the framebuffer pixel under each screen-space point, once connected.
-    async fn targets<const N: usize>(&self, points: [Point; N]) -> Res<(&Input, [(u16, u16); N])> {
+    async fn targets<const N: usize>(&self, points: [Point; N]) -> Res<(Input, [(u16, u16); N])> {
         let input = self.session.input().context("peephole is running --view-only, so input tools are disabled")?;
         self.session.ready(READY_WAIT).await?;
         let fb = self.session.framebuffer();
@@ -261,7 +261,7 @@ impl Peephole {
         for (out, point) in mapped.iter_mut().zip(points) {
             *out = space.to_framebuffer(point.x, point.y)?;
         }
-        Ok((input, mapped))
+        Ok((input.gesture(), mapped))
     }
 
     async fn screenshot_impl(&self, params: ScreenshotParams) -> Res<CallToolResult> {
@@ -396,7 +396,7 @@ impl Peephole {
         let strokes = text_strokes(&params.text)?;
         let (input, []) = self.targets([]).await?;
         for pair in strokes.as_chunks::<2>().0 {
-            send_strokes(input, pair).await?;
+            send_strokes(&input, pair).await?;
             sleep(KEY_GAP).await;
         }
         Ok(done(format!("typed {chars} characters")))
@@ -405,7 +405,7 @@ impl Peephole {
     async fn key_impl(&self, params: KeyParams) -> Res<CallToolResult> {
         let combo = Combo::parse(&params.combo)?;
         let (input, []) = self.targets([]).await?;
-        send_strokes(input, &combo.strokes()).await?;
+        send_strokes(&input, &combo.strokes()).await?;
         Ok(done(format!("pressed {}", params.combo.trim())))
     }
 }
