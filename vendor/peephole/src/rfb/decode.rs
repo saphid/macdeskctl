@@ -13,6 +13,7 @@ use flate2::{Decompress, FlushDecompress};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::proto::encoding;
+use crate::storage::Storage;
 use crate::base::{Res, Void};
 use crate::framebuffer::{BYTES_PER_PIXEL, Framebuffer, Rect};
 
@@ -74,8 +75,9 @@ enum Op {
 /// between updates so steady-state updates allocate nothing.
 pub struct MessageReader {
     zlib: Decompress,
-    wire: Vec<u8>,
-    arena: Vec<u8>,
+    wire: Storage,
+    arena: Storage,
+    used: usize,
     ops: Vec<Op>,
 }
 
@@ -90,8 +92,9 @@ impl MessageReader {
     pub fn new() -> Self {
         Self {
             zlib: Decompress::new(true),
-            wire: Vec::new(),
-            arena: Vec::new(),
+            wire: Storage::default(),
+            arena: Storage::default(),
+            used: 0,
             ops: Vec::new(),
         }
     }
@@ -130,7 +133,7 @@ impl MessageReader {
     }
 
     async fn read_update<R: AsyncRead + Unpin>(&mut self, r: &mut R, (mut width, mut height): (u16, u16)) -> Void {
-        self.arena.clear();
+        self.used = 0;
         self.ops.clear();
         let _padding = r.read_u8().await?;
         let count = r.read_u16().await?;
@@ -186,15 +189,20 @@ impl MessageReader {
     }
 
     async fn read_raw<R: AsyncRead + Unpin>(&mut self, r: &mut R, rect: Rect) -> Void {
-        let start = self.arena.len();
-        self.arena.reserve(rect.area() * BYTES_PER_PIXEL);
+        let start = self.used;
+        self.arena.ensure_space(self.used, rect.area() * BYTES_PER_PIXEL);
         // Row by row, so the wire buffer stays one row long even for a full-screen rectangle.
-        self.wire.resize(usize::from(rect.width) * WIRE_PIXEL, 0);
+        let width = usize::from(rect.width);
+        self.wire.ensure_space(0, width * WIRE_PIXEL);
+        let wire = &mut self.wire[..width * WIRE_PIXEL];
         for _ in 0..rect.height {
-            r.read_exact(&mut self.wire).await.context("reading Raw pixels")?;
-            for pixel in self.wire.as_chunks::<WIRE_PIXEL>().0 {
-                self.arena.extend_from_slice(&pixel[..BYTES_PER_PIXEL]);
+            r.read_exact(wire).await.context("reading Raw pixels")?;
+            let end = self.used + width * BYTES_PER_PIXEL;
+            let row = &mut self.arena[self.used..end];
+            for (rgb, pixel) in row.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut().zip(wire.as_chunks::<WIRE_PIXEL>().0) {
+                rgb.copy_from_slice(&pixel[..BYTES_PER_PIXEL]);
             }
+            self.used = end;
         }
         self.ops.push(Op::Pixels { rect, start });
         Ok(())
@@ -203,30 +211,33 @@ impl MessageReader {
     async fn read_zrle<R: AsyncRead + Unpin>(&mut self, r: &mut R, rect: Rect) -> Void {
         let len = r.read_u32().await?;
         ensure!(len <= MAX_ZRLE_LEN, "the server sent a {len}-byte ZRLE rectangle");
-        self.wire.resize(len as usize, 0);
-        r.read_exact(&mut self.wire).await.context("reading ZRLE data")?;
+        self.wire.ensure_space(0, len as usize);
+        let wire = &mut self.wire[..len as usize];
+        r.read_exact(wire).await.context("reading ZRLE data")?;
 
         // The largest valid tile stream: every tile raw, plus its subencoding byte.
         let tiles = usize::from(rect.width.div_ceil(TILE)) * usize::from(rect.height.div_ceil(TILE));
         let limit = rect.area() * CPIXEL + tiles;
-        let start = self.arena.len();
-        let mut input = &self.wire[..];
+        let start = self.used;
+        let mut input = &wire[..];
         loop {
-            if self.arena.len() == self.arena.capacity() {
-                self.arena.reserve((limit + 64).min(1024 * 1024));
+            if self.used == self.arena.len() {
+                self.arena.ensure_space(self.used, (limit + 64).min(1024 * 1024));
             }
-            let (in_before, out_before) = (self.zlib.total_in(), self.arena.len());
-            self.zlib.decompress_vec(input, &mut self.arena, FlushDecompress::Sync).context("inflating ZRLE data")?;
+            let (in_before, out_before) = (self.zlib.total_in(), self.used);
+            let written = self.zlib.total_out();
+            self.zlib.decompress(input, &mut self.arena[self.used..], FlushDecompress::Sync).context("inflating ZRLE data")?;
+            self.used += usize::try_from(self.zlib.total_out() - written)?;
             let consumed = usize::try_from(self.zlib.total_in() - in_before)?;
             input = &input[consumed..];
-            ensure!(self.arena.len() - start <= limit, "ZRLE data inflated past its rectangle");
+            ensure!(self.used - start <= limit, "ZRLE data inflated past its rectangle");
             // Done once every input byte is in and the inflater stopped short of a full buffer.
-            if input.is_empty() && self.arena.len() < self.arena.capacity() {
+            if input.is_empty() && self.used < self.arena.len() {
                 break;
             }
-            ensure!(consumed > 0 || self.arena.len() > out_before, "ZRLE data stalled the inflater");
+            ensure!(consumed > 0 || self.used > out_before, "ZRLE data stalled the inflater");
         }
-        self.ops.push(Op::Zrle { rect, start, end: self.arena.len() });
+        self.ops.push(Op::Zrle { rect, start, end: self.used });
         Ok(())
     }
 
@@ -243,7 +254,7 @@ impl MessageReader {
                 Op::Pixels { rect, start } => {
                     fb.check(&rect)?;
                     let row_len = usize::from(rect.width) * BYTES_PER_PIXEL;
-                    for (row, pixels) in (rect.y..rect.y + rect.height).zip(self.arena[start..].chunks_exact(row_len)) {
+                    for (row, pixels) in (rect.y..rect.y + rect.height).zip(self.arena[start..self.used].chunks_exact(row_len)) {
                         fb.span_mut(rect.x, row, rect.width).copy_from_slice(pixels);
                     }
                     applied.damage.push(rect);
@@ -460,6 +471,24 @@ mod unit {
     fn pixel(fb: &Framebuffer, x: usize, y: usize) -> [u8; 3] {
         let i = (y * usize::from(fb.width()) + x) * 3;
         fb.pixels()[i..i + 3].try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn mixed_update_grows_the_arena_without_losing_earlier_pixels() {
+        let mut fb = Framebuffer::new(1025, 512);
+        let mut reader = MessageReader::new();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        let tiles = [0, 10, 20, 30];
+        let update = update(&[
+            (Rect::new(1024, 0, 1, 1), encoding::RAW, vec![1, 2, 3, 0]),
+            (Rect::new(1024, 1, 1, 1), encoding::ZRLE, zrle(&mut encoder, &tiles)),
+            (Rect::new(0, 0, 1024, 512), encoding::RAW, [4, 5, 6, 0].repeat(1024 * 512)),
+        ]);
+        read_and_apply(&mut reader, &mut fb, &update).await.unwrap();
+        assert_eq!(pixel(&fb, 1024, 0), [1, 2, 3]);
+        assert_eq!(pixel(&fb, 1024, 1), [10, 20, 30]);
+        assert_eq!(pixel(&fb, 1023, 511), [4, 5, 6]);
+        assert_eq!(fb.clone(), fb);
     }
 
     #[tokio::test]

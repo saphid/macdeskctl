@@ -10,3 +10,4 @@ pub mod rfb;
 pub mod screenshot;
 pub mod session;
 pub mod tests;
+mod storage;

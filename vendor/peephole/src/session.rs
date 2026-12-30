@@ -172,7 +172,7 @@ impl Activity {
 }
 
 /// Keeps the update stream going while a tool waits on it.
-struct Busy<'a>(&'a watch::Sender<Activity>);
+pub(crate) struct Busy<'a>(&'a watch::Sender<Activity>);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
@@ -432,7 +432,7 @@ impl Session {
     }
 
     /// Marks a tool that needs the update stream until the guard drops.
-    fn busy(&self) -> Busy<'_> {
+    pub(crate) fn busy(&self) -> Busy<'_> {
         self.activity.send_modify(|a| {
             a.busy += 1;
             a.used = Some(Instant::now());
@@ -469,9 +469,8 @@ fn backoff(failures: u32) -> Duration {
 async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver<Outgoing>) {
     let mut failures = 0;
     loop {
-        if shared.activity.borrow().idle_for(config.idle.disconnect) {
+        if shared.active_or_release(shared.activity.borrow(), config.idle.disconnect).is_none() {
             // Connect only for a tool: a session nobody uses never touches the server.
-            shared.state.send_replace(State::Idle);
             let mut activity = shared.activity.subscribe();
             discarding(&mut outgoing, async {
                 let _ = activity.wait_for(|a| !a.idle_for(config.idle.disconnect)).await;
@@ -528,14 +527,27 @@ async fn next_outgoing(outgoing: &mut mpsc::Receiver<Outgoing>) -> Outgoing {
     }
 }
 
-/// Resolves once no tool has used the session for `period`.
-async fn until_idle(activity: &watch::Sender<Activity>, period: Duration) {
-    let mut seen = activity.subscribe();
-    loop {
-        let current = *seen.borrow_and_update();
-        if current.idle_for(period) {
-            return;
+impl Shared {
+    /// Both a live socket and a failed connection in backoff can go idle.
+    /// Keep the activity read lock through publication so a racing tool either
+    /// prevents the transition or waits for the next connection in ready().
+    fn active_or_release(&self, activity: watch::Ref<'_, Activity>, period: Duration) -> Option<Activity> {
+        if !activity.idle_for(period) {
+            return Some(*activity);
         }
+        if !matches!(*self.state.borrow(), State::Idle) {
+            self.state.send_replace(State::Idle);
+            drop(activity);
+            write(&self.framebuffer).release_pixels();
+        }
+        None
+    }
+}
+
+/// Resolves once no tool has used the session for `period`.
+async fn until_idle(shared: &Shared, period: Duration) {
+    let mut seen = shared.activity.subscribe();
+    while let Some(current) = shared.active_or_release(seen.borrow_and_update(), period) {
         // A busy tool says when it finishes; otherwise look again when the period would be up. A
         // period past what the clock can hold never ends.
         match current.used.filter(|_| current.busy == 0).and_then(|used| used.checked_add(period)) {
@@ -602,11 +614,7 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     tokio::select! {
         result = read_loop(&mut rd, shared, desktop, &updated_tx, connected) => result.map(|never| match never {}),
         result = write_loop(&mut wr, shared, outgoing, updated_rx, config.idle.pause) => result.map(|never| match never {}),
-        () = until_idle(&shared.activity, config.idle.disconnect) => {
-            // Before the socket closes, so no tool takes this connection for a live one.
-            shared.state.send_replace(State::Idle);
-            Ok(())
-        }
+        () = until_idle(shared, config.idle.disconnect) => Ok(()),
     }
 }
 

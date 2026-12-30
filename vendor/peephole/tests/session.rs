@@ -130,9 +130,53 @@ async fn lets_go_of_the_server_after_a_longer_idle_and_reconnects_for_the_next_t
     session.ready(WAIT).await.unwrap();
     server.closed().await;
     assert_eq!(session.state(), State::Idle);
+    assert!(session.framebuffer().pixels().is_empty());
 
     server.paint(MARK, MARK_RGB);
     session.ready(WAIT).await.unwrap();
     assert_eq!(server.connections(), 2);
     assert_eq!(pixel(&session, MARK), MARK_RGB);
+}
+
+#[tokio::test]
+async fn idle_during_backoff_releases_the_last_frame() {
+    use support::mock::{self, Message, Screen};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = session(listener.local_addr().unwrap(), true, Idle { pause: PAUSE, disconnect: PAUSE });
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        mock::accept(&mut stream, b"RFB 003.008\n", WIDTH, HEIGHT).await.unwrap();
+        loop {
+            let kind = stream.read_u8().await.unwrap();
+            if let Message::Update { incremental: false, area } = mock::read_message(&mut stream, kind).await.unwrap() {
+                let screen = Screen {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    rgb: vec![7; FULL.area() * 3],
+                };
+                stream.write_all(&screen.update(area)).await.unwrap();
+                return stream;
+            }
+        }
+    };
+    let (ready, stream) = tokio::join!(session.ready(WAIT), timeout(WAIT, peer));
+    ready.unwrap();
+    assert_eq!(pixel(&session, MARK), [7; 3]);
+    drop(stream.unwrap());
+    timeout(WAIT, async {
+        while !matches!(session.state(), State::Retrying { .. }) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        while session.state() != State::Idle || !session.framebuffer().pixels().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

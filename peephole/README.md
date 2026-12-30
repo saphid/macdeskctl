@@ -2,7 +2,7 @@
 
 Agents on each Mac can select any of the three shared desktops. See [the installed skill](SKILL.md) for usage and consent rules.
 
-Every Mac runs its own Peephole 0.1.0 executable. Both architectures are built on Corebook from the pinned upstream tree in this repo. The launcher uses loopback for its own desktop and SSH directly to the target for a remote desktop. No other Book needs to be online.
+Every Mac runs its own Peephole 0.1.0 executable. Both architectures are built on Corebook from the pinned Bookscreen source tree. The daemon keeps the desktop during a streaming pause. On idle disconnect it releases the desktop pixels and decoder buffers, retaining dimensions for connection reports. The next tool waits for a new frame. The launcher uses loopback for its own desktop and SSH directly to the target for a remote desktop. No other Book needs to be online.
 
 Local Forgebook sessions use Forgebook's op-agent. Corebook and Relaybook call their local op-agent. It tries the fleet service account in the login Keychain first, then uses lxso1 if the entry is absent or inaccessible. They can fall back to their local Keychains on network outages. A vault refusal fails the request. Forgebook SSH sessions also use lxso1. The service account token stays on its original host. An anonymous pipe supplies the selected Mac login to Peephole. The release may warn about /dev/fd file mode because macOS reports anonymous pipes as 0660. There is no named password file.
 

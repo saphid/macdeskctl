@@ -4,6 +4,7 @@
 use anyhow::ensure;
 
 use crate::base::Void;
+use crate::storage::Storage;
 
 /// Bytes per stored pixel (R, G, B).
 pub const BYTES_PER_PIXEL: usize = 3;
@@ -81,7 +82,8 @@ impl Rect {
 pub struct Framebuffer {
     width: u16,
     height: u16,
-    pixels: Vec<u8>,
+    pixels: Storage,
+    disconnected_size: Option<(u16, u16)>,
 }
 
 impl Framebuffer {
@@ -91,8 +93,22 @@ impl Framebuffer {
         Self {
             width,
             height,
-            pixels: vec![0; usize::from(width) * usize::from(height) * BYTES_PER_PIXEL],
+            disconnected_size: None,
+            pixels: Storage::new(usize::from(width) * usize::from(height) * BYTES_PER_PIXEL),
         }
+    }
+
+    /// Drop the image without leaving addressable bounds over an empty slice.
+    pub(crate) fn release_pixels(&mut self) {
+        *self = Self {
+            disconnected_size: Some(self.reported_size()),
+            ..Self::default()
+        };
+    }
+
+    /// Only screen_info uses the last dimensions if a reconnect fails.
+    pub(crate) fn reported_size(&self) -> (u16, u16) {
+        self.disconnected_size.unwrap_or((self.width, self.height))
     }
 
     #[must_use]
@@ -225,6 +241,18 @@ mod unit {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn disconnected_geometry_is_only_for_reporting() {
+        let mut fb = Framebuffer::new(640, 480);
+        fb.release_pixels();
+        fb.release_pixels();
+        assert_eq!(fb.reported_size(), (640, 480));
+        assert_eq!(fb.bounds(), Rect::default());
+        assert!(fb.crop(&Rect::new(0, 0, 1, 1)).is_err());
+        fb = Framebuffer::new(320, 200);
+        assert_eq!(fb.reported_size(), (320, 200));
+    }
 
     /// A 4x3 framebuffer whose red channel numbers the pixels 0..12.
     fn numbered() -> Framebuffer {
