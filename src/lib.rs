@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 pub struct Mac {
     client: Peephole,
     session: Arc<Session>,
+    readings: ocr::Readings,
 }
 
 pub fn image(reply: &Value) -> Result<Vec<u8>> {
@@ -118,6 +119,7 @@ impl Mac {
         Ok(Self {
             client: Peephole::new(session.clone(), DEFAULT_MAX_EDGE),
             session,
+            readings: ocr::Readings::default(),
         })
     }
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
@@ -168,20 +170,28 @@ impl Mac {
                 self.session.freshen(area, Duration::from_secs(5)).await?,
                 "Stale frame"
             );
-            let fb = {
+            let native = cfg!(target_os = "macos") || region.is_some();
+            let known = {
                 let current = self.session.framebuffer();
                 ensure!(
                     current.bounds() == bounds,
                     "Display changed during recognition"
                 );
-                if region.is_some() {
-                    current.cropped(&area)?
-                } else {
-                    current.clone()
+                match self.readings.recall(&current, &area, native) {
+                    Some(reading) => Ok(reading),
+                    None if region.is_some() => Err(current.cropped(&area)?),
+                    None => Err(current.clone()),
                 }
             };
-            let native = cfg!(target_os = "macos") || region.is_some();
-            let (mut hits, original) = ocr::read(fb, native).await?;
+            let reading = match known {
+                Ok(reading) => reading,
+                Err(fb) => {
+                    let (hits, fb) = ocr::read(fb, native).await?;
+                    self.readings.keep(hits, fb, native, &bounds)
+                }
+            };
+            let original = &reading.pixels;
+            let mut hits = reading.hits.clone();
             if native {
                 project(&mut hits, area, &space);
             }
@@ -201,7 +211,7 @@ impl Mac {
                 .collect();
             match action {
                 "click_text" => {
-                    let h = checked_target(&matches, &original, &self.session.framebuffer())?;
+                    let h = checked_target(&matches, original, &self.session.framebuffer())?;
                     return Ok(serde_json::to_value(
                         self.client
                             .click_impl(peephole::mcp::ClickParams {
@@ -462,5 +472,125 @@ mod discovery {
         assert!(fb.matches(&area, sample.pixels()));
         fb.fill(&Rect::new(20, 30, 1, 1), [1, 2, 3]).unwrap();
         assert!(!fb.matches(&area, sample.pixels()));
+    }
+}
+
+#[cfg(test)]
+mod reuse {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    const SIZE: (u16, u16) = (64, 32);
+
+    /// A flat grey screen that ignores incremental requests, as Apple's does while a menu is open:
+    /// only an outright refresh shows a change. Logs those refreshes.
+    #[derive(Default)]
+    struct Screen {
+        shade: u8,
+        refreshes: usize,
+    }
+
+    async fn serve(mut s: TcpStream, screen: Arc<Mutex<Screen>>) -> std::io::Result<()> {
+        s.write_all(b"RFB 003.008\n").await?;
+        s.read_exact(&mut [0; 12]).await?;
+        s.write_all(&[1, 1]).await?;
+        s.read_u8().await?;
+        s.write_u32(0).await?;
+        s.read_u8().await?;
+        s.write_u16(SIZE.0).await?;
+        s.write_u16(SIZE.1).await?;
+        s.write_all(&[0; 16]).await?;
+        s.write_u32(0).await?;
+        loop {
+            match s.read_u8().await? {
+                0 => drop(s.read_exact(&mut [0; 19]).await?),
+                2 => {
+                    s.read_u8().await?;
+                    let count = usize::from(s.read_u16().await?);
+                    s.read_exact(&mut vec![0; count * 4]).await?;
+                }
+                3 => {
+                    let mut request = [0; 9];
+                    s.read_exact(&mut request).await?;
+                    if request[0] != 0 {
+                        continue;
+                    }
+                    let shade = {
+                        let mut screen = screen.lock().unwrap();
+                        screen.refreshes += 1;
+                        screen.shade
+                    };
+                    let area = &request[1..];
+                    let side =
+                        |at: usize| usize::from(u16::from_be_bytes([area[at], area[at + 1]]));
+                    let mut update = vec![0, 0, 0, 1];
+                    update.extend(area);
+                    update.extend([0; 4]);
+                    update.extend(vec![shade; side(4) * side(6) * 4]);
+                    s.write_all(&update).await?;
+                }
+                4 => drop(s.read_exact(&mut [0; 7]).await?),
+                _ => drop(s.read_exact(&mut [0; 5]).await?),
+            }
+        }
+    }
+
+    /// A planted reading stands in for the OCR engine, which not every test host has.
+    #[tokio::test]
+    async fn repeated_reads_reuse_a_frame_but_input_still_forces_a_refresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let screen = Arc::new(Mutex::new(Screen {
+            shade: 90,
+            refreshes: 0,
+        }));
+        let shared = screen.clone();
+        tokio::spawn(async move { serve(listener.accept().await.unwrap().0, shared).await });
+        let session = Arc::new(Session::spawn(SessionConfig {
+            host: "127.0.0.1".into(),
+            port,
+            credentials: Credentials::default(),
+            view_only: false,
+            idle: Idle::default(),
+        }));
+        let mac = Mac::from_session(session, Duration::from_secs(5))
+            .await
+            .unwrap();
+        mac.frame_ready().await.unwrap();
+        let planted = ocr::Hit {
+            text: "Planted".into(),
+            x: 20,
+            y: 10,
+            confidence: 1.,
+        };
+        let seen = mac.session.framebuffer().clone();
+        let whole = seen.bounds();
+        mac.readings
+            .keep(vec![planted], seen, cfg!(target_os = "macos"), &whole);
+        let find = || async {
+            mac.call("find", json!({"text":"planted"}))
+                .await
+                .map(|r| r["content"][0]["text"].as_str().unwrap().to_owned())
+        };
+        let refreshes = || screen.lock().unwrap().refreshes;
+
+        let first = find().await.unwrap();
+        assert!(first.contains("\"x\":20,\"y\":10"), "{first}");
+        assert_eq!(find().await.unwrap(), first);
+        assert_eq!(refreshes(), 1);
+
+        mac.call("move", json!({"x":1,"y":1})).await.unwrap();
+        assert_eq!(find().await.unwrap(), first, "same pixels after input");
+        assert_eq!(refreshes(), 2, "input makes the next read ask the server");
+
+        mac.call("move", json!({"x":2,"y":1})).await.unwrap();
+        screen.lock().unwrap().shade = 91;
+        // Without an OCR engine this is an error. Either way the old text is gone.
+        assert!(!find().await.is_ok_and(|text| text.contains("Planted")));
+        assert_eq!(refreshes(), 3);
     }
 }
