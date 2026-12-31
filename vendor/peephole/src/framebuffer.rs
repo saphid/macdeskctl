@@ -7,6 +7,35 @@ use crate::base::Void;
 
 /// Bytes per stored pixel (R, G, B).
 pub const BYTES_PER_PIXEL: usize = 3;
+/// 64 RGB pixels (192 bytes = 12 x 16-byte SIMD vectors), matching a full ZRLE tile row.
+const FILL_PATTERN_LEN: usize = 64 * BYTES_PER_PIXEL;
+
+/// Builds a 64-pixel repeated RGB pattern for fast contiguous span fills.
+#[inline]
+fn rgb_pattern(rgb: [u8; 3]) -> [u8; FILL_PATTERN_LEN] {
+    let mut pat = [0u8; FILL_PATTERN_LEN];
+    for chunk in pat.as_chunks_mut::<BYTES_PER_PIXEL>().0 {
+        *chunk = rgb;
+    }
+    pat
+}
+
+/// Fills an RGB8 slice (whose length is a multiple of 3) with `rgb`, using a prebuilt pattern.
+#[inline]
+fn fill_rgb_with_pattern(dst: &mut [u8], rgb: [u8; 3], pat: &[u8; FILL_PATTERN_LEN]) {
+    if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+        dst.fill(rgb[0]);
+        return;
+    }
+    let mut chunks = dst.chunks_exact_mut(pat.len());
+    for chunk in &mut chunks {
+        chunk.copy_from_slice(pat);
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        rem.copy_from_slice(&pat[..rem.len()]);
+    }
+}
 
 /// A rectangle in framebuffer pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,14 +165,19 @@ impl Framebuffer {
         Ok(())
     }
 
-    fn offset(&self, x: u16, y: u16) -> usize {
+    #[inline]
+    pub(crate) fn offset(&self, x: u16, y: u16) -> usize {
         (usize::from(y) * usize::from(self.width) + usize::from(x)) * BYTES_PER_PIXEL
     }
 
-    /// `len` pixels of row `y` starting at column `x`. The caller has checked the span.
-    pub(crate) fn span_mut(&mut self, x: u16, y: u16, len: u16) -> &mut [u8] {
-        let start = self.offset(x, y);
-        &mut self.pixels[start..start + usize::from(len) * BYTES_PER_PIXEL]
+    #[inline]
+    pub(crate) fn stride(&self) -> usize {
+        usize::from(self.width) * BYTES_PER_PIXEL
+    }
+
+    #[inline]
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
     }
 
     /// Paints `rect` one colour.
@@ -153,12 +187,40 @@ impl Framebuffer {
     /// When `rect` is out of bounds.
     pub fn fill(&mut self, rect: &Rect, rgb: [u8; 3]) -> Void {
         self.check(rect)?;
-        for row in rect.y..rect.y + rect.height {
-            for pixel in self.span_mut(rect.x, row, rect.width).as_chunks_mut::<BYTES_PER_PIXEL>().0 {
-                *pixel = rgb;
+        self.fill_checked(*rect, rgb);
+        Ok(())
+    }
+
+    /// Paints `rect` one colour after the caller has already verified `self.check(rect)`.
+    pub(crate) fn fill_checked(&mut self, rect: Rect, rgb: [u8; 3]) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let stride = self.stride();
+        let row_len = usize::from(rect.width) * BYTES_PER_PIXEL;
+        let start = self.offset(rect.x, rect.y);
+        if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+            if rect.x == 0 && rect.width == self.width {
+                self.pixels[start..start + row_len * usize::from(rect.height)].fill(rgb[0]);
+            } else {
+                let mut off = start;
+                for _ in 0..rect.height {
+                    self.pixels[off..off + row_len].fill(rgb[0]);
+                    off += stride;
+                }
+            }
+            return;
+        }
+        let pat = rgb_pattern(rgb);
+        if rect.x == 0 && rect.width == self.width {
+            fill_rgb_with_pattern(&mut self.pixels[start..start + row_len * usize::from(rect.height)], rgb, &pat);
+        } else {
+            let mut off = start;
+            for _ in 0..rect.height {
+                fill_rgb_with_pattern(&mut self.pixels[off..off + row_len], rgb, &pat);
+                off += stride;
             }
         }
-        Ok(())
     }
 
     /// Copies the `dst`-sized block at (`src_x`, `src_y`) onto `dst` (RFB `CopyRect`). Source and
@@ -202,6 +264,10 @@ impl Framebuffer {
     pub fn crop(&self, rect: &Rect) -> crate::base::Res<Vec<u8>> {
         self.check(rect)?;
         let row_len = usize::from(rect.width) * BYTES_PER_PIXEL;
+        if rect.x == 0 && rect.width == self.width {
+            let start = self.offset(0, rect.y);
+            return Ok(self.pixels[start..start + row_len * usize::from(rect.height)].to_vec());
+        }
         let mut out = Vec::with_capacity(rect.area() * BYTES_PER_PIXEL);
         for row in rect.y..rect.y + rect.height {
             let start = self.offset(rect.x, row);
@@ -218,7 +284,14 @@ impl Framebuffer {
         if self.check(rect).is_err() || pixels.len() != rect.area() * BYTES_PER_PIXEL {
             return false;
         }
+        if rect.width == 0 || rect.height == 0 {
+            return true;
+        }
         let row_len = usize::from(rect.width) * BYTES_PER_PIXEL;
+        if rect.x == 0 && rect.width == self.width {
+            let start = self.offset(0, rect.y);
+            return &self.pixels[start..start + row_len * usize::from(rect.height)] == pixels;
+        }
         (rect.y..rect.y + rect.height).zip(pixels.chunks_exact(row_len)).all(|(row, expected)| {
             let start = self.offset(rect.x, row);
             &self.pixels[start..start + row_len] == expected
@@ -323,5 +396,42 @@ mod unit {
         assert!(!area.is_covered_by(&[Rect::new(200, 200, 10, 10)]), "a rect elsewhere");
         assert!(!area.is_covered_by(&[Rect::new(10, 10, 49, 50), Rect::new(60, 10, 50, 50)]), "a one-pixel gap");
         assert!(!area.is_covered_by(&[Rect::new(10, 10, 100, 25), Rect::new(10, 35, 99, 25)]), "a missing corner pixel");
+    }
+
+    #[test]
+    fn fill_handles_full_width_partial_grayscale_and_empty_rects() {
+        let mut fb = Framebuffer::new(150, 4);
+        // Full-width non-gray (spans multiple 64-pixel fill patterns).
+        fb.fill(&fb.bounds(), [12, 34, 56]).unwrap();
+        assert!(fb.pixels().as_chunks::<3>().0.iter().all(|p| *p == [12, 34, 56]));
+        // Full-width grayscale fast path.
+        fb.fill(&Rect::new(0, 1, 150, 2), [99, 99, 99]).unwrap();
+        assert_eq!(fb.crop(&Rect::new(0, 0, 1, 1)).unwrap(), [12, 34, 56]);
+        assert_eq!(fb.crop(&Rect::new(149, 1, 1, 1)).unwrap(), [99, 99, 99]);
+        assert_eq!(fb.crop(&Rect::new(0, 3, 1, 1)).unwrap(), [12, 34, 56]);
+        // Partial sub-rect > 64 pixels wide.
+        let sub = Rect::new(5, 1, 100, 2);
+        fb.fill(&sub, [1, 2, 3]).unwrap();
+        assert_eq!(fb.crop(&Rect::new(4, 1, 1, 1)).unwrap(), [99, 99, 99]);
+        assert_eq!(fb.crop(&Rect::new(5, 1, 1, 1)).unwrap(), [1, 2, 3]);
+        assert_eq!(fb.crop(&Rect::new(104, 2, 1, 1)).unwrap(), [1, 2, 3]);
+        assert_eq!(fb.crop(&Rect::new(105, 2, 1, 1)).unwrap(), [99, 99, 99]);
+        // Empty rect is a no-op and matches an empty baseline.
+        let empty = Rect::new(10, 1, 0, 2);
+        fb.fill(&empty, [255, 0, 0]).unwrap();
+        assert!(fb.crop(&empty).unwrap().is_empty());
+        assert!(fb.matches(&empty, &[]));
+    }
+
+    #[test]
+    fn full_width_crop_and_matches_round_trip() {
+        let mut fb = numbered();
+        let band = Rect::new(0, 1, 4, 2);
+        let snap = fb.crop(&band).unwrap();
+        assert!(fb.matches(&band, &snap));
+        fb.fill(&Rect::new(0, 0, 4, 1), [7, 8, 9]).unwrap();
+        assert!(fb.matches(&band, &snap));
+        fb.fill(&Rect::new(3, 2, 1, 1), [7, 8, 9]).unwrap();
+        assert!(!fb.matches(&band, &snap));
     }
 }

@@ -1,0 +1,31 @@
+#!/bin/bash
+# Pass the two clean release deps directories (baseline first).
+set -euo pipefail
+[ "$#" -eq 2 ] || { echo "usage: $0 OLD/target/release/deps NEW/target/release/deps" >&2; exit 2; }
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+python3 - "$d/packed.rfb" <<'PY'
+import struct,sys,zlib
+from pathlib import Path
+# One 5120 x 2880 ZRLE rectangle of 64 x 64 two-colour tiles, red and blue stripes.
+tile = bytes([2,255,0,0,0,0,255]) + b'\x55' * 512
+z = zlib.compressobj()
+payload = z.compress(tile * (80*45)) + z.flush(zlib.Z_SYNC_FLUSH)
+header = struct.pack('>BBHHHHHiI', 0,0,1,0,0,5120,2880,16,len(payload))
+Path(sys.argv[1]).write_bytes(header + payload)
+PY
+for side in before after; do
+    libs=("$1"/libpeephole-*.rlib)
+    runtime=("$1"/libtokio-*.rlib)
+    if [ "${#libs[@]}" != 1 ] || [ "${#runtime[@]}" != 1 ]; then
+        echo "Use clean target directories with a single release build" >&2
+        exit 1
+    fi
+    rustc --edition 2024 -O -L "dependency=$1" --extern "peephole=${libs[0]}" \
+        --extern "tokio=${runtime[0]}" "$(dirname "$0")/frame.rs" -o "$d/$side"
+    shift
+done
+for side in before after after before before after; do
+    printf '%s ' "$side"
+    "$d/$side" "$d/packed.rfb"
+done

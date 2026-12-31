@@ -22,6 +22,8 @@ const WIRE_PIXEL: usize = 4;
 const CPIXEL: usize = 3;
 /// ZRLE tiles are 64x64.
 const TILE: u16 = 64;
+/// Wire chunk size for streaming Raw and ZRLE reads (matches the session read buffer).
+const WIRE_CHUNK: usize = 256 * 1024;
 /// The most compressed data we accept for one ZRLE rectangle.
 const MAX_ZRLE_LEN: u32 = 256 * 1024 * 1024;
 /// The longest clipboard text we read (and discard).
@@ -187,14 +189,26 @@ impl MessageReader {
 
     async fn read_raw<R: AsyncRead + Unpin>(&mut self, r: &mut R, rect: Rect) -> Void {
         let start = self.arena.len();
-        self.arena.reserve(rect.area() * BYTES_PER_PIXEL);
-        // Row by row, so the wire buffer stays one row long even for a full-screen rectangle.
-        self.wire.resize(usize::from(rect.width) * WIRE_PIXEL, 0);
-        for _ in 0..rect.height {
-            r.read_exact(&mut self.wire).await.context("reading Raw pixels")?;
-            for pixel in self.wire.as_chunks::<WIRE_PIXEL>().0 {
-                self.arena.extend_from_slice(&pixel[..BYTES_PER_PIXEL]);
-            }
+        let mut remaining_pixels = rect.area();
+        if remaining_pixels == 0 {
+            self.ops.push(Op::Pixels { rect, start });
+            return Ok(());
+        }
+        let max_chunk_pixels = WIRE_CHUNK / WIRE_PIXEL;
+        let wire_need = remaining_pixels.min(max_chunk_pixels) * WIRE_PIXEL;
+        if self.wire.len() < wire_need {
+            self.wire.resize(wire_need, 0);
+        }
+        self.arena.resize(start + remaining_pixels * BYTES_PER_PIXEL, 0);
+        let mut out_off = start;
+        while remaining_pixels > 0 {
+            let chunk_pixels = remaining_pixels.min(max_chunk_pixels);
+            let wire = &mut self.wire[..chunk_pixels * WIRE_PIXEL];
+            r.read_exact(wire).await.context("reading Raw pixels")?;
+            let out_len = chunk_pixels * BYTES_PER_PIXEL;
+            unpack_rgbx_to_rgb(wire, &mut self.arena[out_off..out_off + out_len]);
+            out_off += out_len;
+            remaining_pixels -= chunk_pixels;
         }
         self.ops.push(Op::Pixels { rect, start });
         Ok(())
@@ -203,28 +217,46 @@ impl MessageReader {
     async fn read_zrle<R: AsyncRead + Unpin>(&mut self, r: &mut R, rect: Rect) -> Void {
         let len = r.read_u32().await?;
         ensure!(len <= MAX_ZRLE_LEN, "the server sent a {len}-byte ZRLE rectangle");
-        self.wire.resize(len as usize, 0);
-        r.read_exact(&mut self.wire).await.context("reading ZRLE data")?;
+        let mut remaining = len as usize;
 
         // The largest valid tile stream: every tile raw, plus its subencoding byte.
         let tiles = usize::from(rect.width.div_ceil(TILE)) * usize::from(rect.height.div_ceil(TILE));
         let limit = rect.area() * CPIXEL + tiles;
         let start = self.arena.len();
-        let mut input = &self.wire[..];
-        loop {
-            if self.arena.len() == self.arena.capacity() {
-                self.arena.reserve((limit + 64).min(1024 * 1024));
+        let initial_cap = remaining.saturating_mul(4).max(4096).min(limit.saturating_add(1));
+        if self.arena.capacity() - self.arena.len() < initial_cap {
+            self.arena.reserve(initial_cap);
+        }
+
+        let chunk_cap = remaining.min(WIRE_CHUNK);
+        if self.wire.len() < chunk_cap {
+            self.wire.resize(chunk_cap, 0);
+        }
+
+        while remaining > 0 {
+            let chunk_len = remaining.min(WIRE_CHUNK);
+            r.read_exact(&mut self.wire[..chunk_len]).await.context("reading ZRLE data")?;
+            remaining -= chunk_len;
+            let flush = if remaining == 0 { FlushDecompress::Sync } else { FlushDecompress::None };
+            let mut input = &self.wire[..chunk_len];
+            loop {
+                if self.arena.len() == self.arena.capacity() {
+                    let produced = self.arena.len() - start;
+                    let room = limit.saturating_sub(produced).saturating_add(1);
+                    let grow = produced.max(64 * 1024).min(room);
+                    self.arena.reserve(grow);
+                }
+                let (in_before, out_before) = (self.zlib.total_in(), self.arena.len());
+                self.zlib.decompress_vec(input, &mut self.arena, flush).context("inflating ZRLE data")?;
+                let consumed = usize::try_from(self.zlib.total_in() - in_before)?;
+                input = &input[consumed..];
+                ensure!(self.arena.len() - start <= limit, "ZRLE data inflated past its rectangle");
+                // Done once every input byte is in and the inflater stopped short of a full buffer.
+                if input.is_empty() && self.arena.len() < self.arena.capacity() {
+                    break;
+                }
+                ensure!(consumed > 0 || self.arena.len() > out_before, "ZRLE data stalled the inflater");
             }
-            let (in_before, out_before) = (self.zlib.total_in(), self.arena.len());
-            self.zlib.decompress_vec(input, &mut self.arena, FlushDecompress::Sync).context("inflating ZRLE data")?;
-            let consumed = usize::try_from(self.zlib.total_in() - in_before)?;
-            input = &input[consumed..];
-            ensure!(self.arena.len() - start <= limit, "ZRLE data inflated past its rectangle");
-            // Done once every input byte is in and the inflater stopped short of a full buffer.
-            if input.is_empty() && self.arena.len() < self.arena.capacity() {
-                break;
-            }
-            ensure!(consumed > 0 || self.arena.len() > out_before, "ZRLE data stalled the inflater");
         }
         self.ops.push(Op::Zrle { rect, start, end: self.arena.len() });
         Ok(())
@@ -243,8 +275,20 @@ impl MessageReader {
                 Op::Pixels { rect, start } => {
                     fb.check(&rect)?;
                     let row_len = usize::from(rect.width) * BYTES_PER_PIXEL;
-                    for (row, pixels) in (rect.y..rect.y + rect.height).zip(self.arena[start..].chunks_exact(row_len)) {
-                        fb.span_mut(rect.x, row, rect.width).copy_from_slice(pixels);
+                    let total = row_len * usize::from(rect.height);
+                    if total > 0 {
+                        if rect.x == 0 && rect.width == fb.width() {
+                            let dst_off = fb.offset(0, rect.y);
+                            fb.pixels_mut()[dst_off..dst_off + total].copy_from_slice(&self.arena[start..start + total]);
+                        } else {
+                            let stride = fb.stride();
+                            let mut dst_off = fb.offset(rect.x, rect.y);
+                            let pixels = fb.pixels_mut();
+                            for src_row in self.arena[start..start + total].chunks_exact(row_len) {
+                                pixels[dst_off..dst_off + row_len].copy_from_slice(src_row);
+                                dst_off += stride;
+                            }
+                        }
                     }
                     applied.damage.push(rect);
                 }
@@ -271,10 +315,45 @@ impl MessageReader {
     }
 }
 
+/// Drops the 4th padding byte from RGBX wire pixels into packed RGB8 output.
+#[inline]
+fn unpack_rgbx_to_rgb(src: &[u8], dst: &mut [u8]) {
+    let (src_quads, src_rem) = src.as_chunks::<16>();
+    let (dst_quads, dst_rem) = dst.as_chunks_mut::<12>();
+    for (s, d) in src_quads.iter().zip(dst_quads.iter_mut()) {
+        *d = [s[0], s[1], s[2], s[4], s[5], s[6], s[8], s[9], s[10], s[12], s[13], s[14]];
+    }
+    for (s, d) in src_rem.as_chunks::<WIRE_PIXEL>().0.iter().zip(dst_rem.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut()) {
+        *d = [s[0], s[1], s[2]];
+    }
+}
+
 async fn discard<R: AsyncRead + Unpin>(r: &mut R, len: u64) -> Void {
     let skipped = tokio::io::copy(&mut r.take(len), &mut tokio::io::sink()).await?;
     ensure!(skipped == len, "the connection closed mid-message");
     Ok(())
+}
+
+/// Lightweight copyable error used inside tight ZRLE tile loops so LLVM keeps hot loops
+/// free of `anyhow::Error` drop glue; converted once at the tile boundary.
+#[derive(Clone, Copy)]
+enum ZrleErr {
+    EndedEarly,
+    PaletteOutOfRange,
+    RunOverflow,
+    InvalidSubencoding(u8),
+}
+
+impl ZrleErr {
+    #[cold]
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::EndedEarly => anyhow::anyhow!("ZRLE tile data ended early"),
+            Self::PaletteOutOfRange => anyhow::anyhow!("ZRLE palette index out of range"),
+            Self::RunOverflow => anyhow::anyhow!("a ZRLE run overflows its tile"),
+            Self::InvalidSubencoding(other) => anyhow::anyhow!("invalid ZRLE subencoding {other}"),
+        }
+    }
 }
 
 /// A cursor over inflated ZRLE data.
@@ -283,29 +362,49 @@ struct Bytes<'a> {
 }
 
 impl<'a> Bytes<'a> {
-    fn take(&mut self, n: usize) -> Res<&'a [u8]> {
-        ensure!(n <= self.data.len(), "ZRLE tile data ended early");
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ZrleErr> {
+        if n > self.data.len() {
+            return Err(ZrleErr::EndedEarly);
+        }
         let (head, tail) = self.data.split_at(n);
         self.data = tail;
         Ok(head)
     }
 
-    fn u8(&mut self) -> Res<u8> {
-        Ok(self.take(1)?[0])
+    #[inline]
+    fn u8(&mut self) -> Result<u8, ZrleErr> {
+        let Some((&b, tail)) = self.data.split_first() else {
+            return Err(ZrleErr::EndedEarly);
+        };
+        self.data = tail;
+        Ok(b)
     }
 
-    fn cpixel(&mut self) -> Res<[u8; 3]> {
+    #[inline]
+    fn cpixel(&mut self) -> Result<[u8; 3], ZrleErr> {
         let p = self.take(CPIXEL)?;
         Ok([p[0], p[1], p[2]])
     }
 
-    fn palette(&mut self, size: usize) -> Res<Vec<[u8; 3]>> {
-        (0..size).map(|_| self.cpixel()).collect()
+    #[inline]
+    fn palette<const N: usize>(&mut self, size: usize) -> Result<[[u8; 3]; N], ZrleErr> {
+        let raw = self.take(size * CPIXEL)?;
+        let mut pal = [[0u8; 3]; N];
+        for (dst, src) in pal[..size].iter_mut().zip(raw.as_chunks::<CPIXEL>().0) {
+            *dst = *src;
+        }
+        Ok(pal)
     }
 
     /// A ZRLE run length: bytes summed until one is not 255, plus one.
-    fn run_length(&mut self) -> Res<usize> {
-        let mut len = 1;
+    #[inline]
+    fn run_length(&mut self) -> Result<usize, ZrleErr> {
+        let b = self.u8()?;
+        if b != 255 {
+            return Ok(usize::from(b) + 1);
+        }
+        let mut len = 256;
         loop {
             let b = self.u8()?;
             len += usize::from(b);
@@ -316,105 +415,261 @@ impl<'a> Bytes<'a> {
     }
 }
 
-/// Writes runs of pixels into a tile in raster order.
-struct TileWriter {
-    tile: Rect,
-    next: usize,
-}
-
-impl TileWriter {
-    fn run(&mut self, fb: &mut Framebuffer, rgb: [u8; 3], len: usize) -> Void {
-        ensure!(len <= self.tile.area() - self.next, "a ZRLE run overflows its tile");
-        let width = usize::from(self.tile.width);
-        let mut left = len;
-        while left > 0 {
-            let (row, col) = (self.next / width, self.next % width);
-            let span = left.min(width - col);
-            // Both fit in u16: they are bounded by the tile's width and height.
-            let (x, y) = (self.tile.x + u16::try_from(col)?, self.tile.y + u16::try_from(row)?);
-            for pixel in fb.span_mut(x, y, u16::try_from(span)?).as_chunks_mut::<BYTES_PER_PIXEL>().0 {
-                *pixel = rgb;
-            }
-            self.next += span;
-            left -= span;
-        }
-        Ok(())
-    }
-
-    fn is_full(&self) -> bool {
-        self.next == self.tile.area()
+/// Copies a decoded contiguous `tile.width x tile.height` tile from `buf` into `fb`.
+#[inline]
+fn blit_tile(fb: &mut Framebuffer, tile: Rect, buf: &[[u8; 3]]) {
+    let row_bytes = usize::from(tile.width) * BYTES_PER_PIXEL;
+    let stride = fb.stride();
+    let mut dst_off = fb.offset(tile.x, tile.y);
+    let pixels = fb.pixels_mut();
+    let src_bytes = buf.as_flattened();
+    for src_row in src_bytes[..tile.area() * BYTES_PER_PIXEL].chunks_exact(row_bytes) {
+        pixels[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+        dst_off += stride;
     }
 }
 
 fn apply_zrle(fb: &mut Framebuffer, rect: Rect, data: &[u8]) -> Void {
     fb.check(&rect)?;
     let mut bytes = Bytes { data };
+    let mut tile_buf = [[0u8; 3]; (TILE as usize) * (TILE as usize)];
     for ty in (0..rect.height).step_by(usize::from(TILE)) {
         for tx in (0..rect.width).step_by(usize::from(TILE)) {
             let tile = Rect::new(rect.x + tx, rect.y + ty, TILE.min(rect.width - tx), TILE.min(rect.height - ty));
-            apply_tile(fb, tile, &mut bytes)?;
+            apply_tile(fb, tile, &mut bytes, &mut tile_buf).map_err(ZrleErr::into_anyhow)?;
         }
     }
     ensure!(bytes.data.is_empty(), "ZRLE rectangle has {} bytes left over", bytes.data.len());
     Ok(())
 }
 
-fn apply_tile(fb: &mut Framebuffer, tile: Rect, bytes: &mut Bytes<'_>) -> Void {
+fn apply_tile_raw(fb: &mut Framebuffer, tile: Rect, bytes: &mut Bytes<'_>) -> Result<(), ZrleErr> {
+    let row_bytes = usize::from(tile.width) * CPIXEL;
+    let src = bytes.take(row_bytes * usize::from(tile.height))?;
+    let stride = fb.stride();
+    let mut dst_off = fb.offset(tile.x, tile.y);
+    let pixels = fb.pixels_mut();
+    for src_row in src.chunks_exact(row_bytes) {
+        pixels[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+        dst_off += stride;
+    }
+    Ok(())
+}
+
+fn apply_tile_packed_1bpp(fb: &mut Framebuffer, tile: Rect, bytes: &mut Bytes<'_>) -> Result<(), ZrleErr> {
+    let pal = bytes.palette::<2>(2)?;
+    let mut lut = [[0u8; 12]; 16];
+    for (nibble, entry) in lut.iter_mut().enumerate() {
+        let p0 = pal[(nibble >> 3) & 1];
+        let p1 = pal[(nibble >> 2) & 1];
+        let p2 = pal[(nibble >> 1) & 1];
+        let p3 = pal[nibble & 1];
+        *entry = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]];
+    }
+    let width = usize::from(tile.width);
+    let row_bytes = width.div_ceil(8);
+    let full_bytes = width / 8;
+    let rem_pixels = width % 8;
+    let packed_all = bytes.take(row_bytes * usize::from(tile.height))?;
+    let stride = fb.stride();
+    let mut dst_off = fb.offset(tile.x, tile.y);
+    let pixels = fb.pixels_mut();
+    for packed in packed_all.chunks_exact(row_bytes) {
+        let row_dst = &mut pixels[dst_off..dst_off + width * BYTES_PER_PIXEL];
+        let (octets, tail) = row_dst.split_at_mut(full_bytes * 24);
+        for (&b, dst) in packed[..full_bytes].iter().zip(octets.as_chunks_mut::<24>().0) {
+            dst[..12].copy_from_slice(&lut[usize::from(b >> 4)]);
+            dst[12..].copy_from_slice(&lut[usize::from(b & 0x0f)]);
+        }
+        if rem_pixels > 0 {
+            let last = packed[full_bytes];
+            for (i, dst) in tail.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut().enumerate() {
+                *dst = pal[usize::from((last >> (7 - i)) & 1)];
+            }
+        }
+        dst_off += stride;
+    }
+    Ok(())
+}
+
+fn apply_tile_packed_2bpp(fb: &mut Framebuffer, tile: Rect, pal_size: usize, bytes: &mut Bytes<'_>) -> Result<(), ZrleErr> {
+    let pal = bytes.palette::<4>(pal_size)?;
+    let width = usize::from(tile.width);
+    let row_bytes = (width * 2).div_ceil(8);
+    let full_bytes = width / 4;
+    let rem_pixels = width % 4;
+    let packed_all = bytes.take(row_bytes * usize::from(tile.height))?;
+    let stride = fb.stride();
+    let mut dst_off = fb.offset(tile.x, tile.y);
+    let pixels = fb.pixels_mut();
+    if pal_size == 4 {
+        let mut lut = [[0u8; 6]; 16];
+        for (nibble, entry) in lut.iter_mut().enumerate() {
+            let p0 = pal[(nibble >> 2) & 3];
+            let p1 = pal[nibble & 3];
+            *entry = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]];
+        }
+        for packed in packed_all.chunks_exact(row_bytes) {
+            let row_dst = &mut pixels[dst_off..dst_off + width * BYTES_PER_PIXEL];
+            let (quads, tail) = row_dst.split_at_mut(full_bytes * 12);
+            for (&b, dst) in packed[..full_bytes].iter().zip(quads.as_chunks_mut::<12>().0) {
+                dst[..6].copy_from_slice(&lut[usize::from(b >> 4)]);
+                dst[6..].copy_from_slice(&lut[usize::from(b & 0x0f)]);
+            }
+            if rem_pixels > 0 {
+                let last = packed[full_bytes];
+                for (i, dst) in tail.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut().enumerate() {
+                    *dst = pal[usize::from((last >> (6 - i * 2)) & 3)];
+                }
+            }
+            dst_off += stride;
+        }
+        return Ok(());
+    }
+    for packed in packed_all.chunks_exact(row_bytes) {
+        let row_dst = &mut pixels[dst_off..dst_off + width * BYTES_PER_PIXEL];
+        let (quads, tail) = row_dst.split_at_mut(full_bytes * 12);
+        for (&b, dst) in packed[..full_bytes].iter().zip(quads.as_chunks_mut::<12>().0) {
+            let (i0, i1, i2, i3) = (usize::from(b >> 6), usize::from((b >> 4) & 3), usize::from((b >> 2) & 3), usize::from(b & 3));
+            if i0 >= pal_size || i1 >= pal_size || i2 >= pal_size || i3 >= pal_size {
+                return Err(ZrleErr::PaletteOutOfRange);
+            }
+            let (p0, p1, p2, p3) = (pal[i0], pal[i1], pal[i2], pal[i3]);
+            *dst = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]];
+        }
+        if rem_pixels > 0 {
+            let last = packed[full_bytes];
+            for (i, dst) in tail.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut().enumerate() {
+                let idx = usize::from((last >> (6 - i * 2)) & 3);
+                if idx >= pal_size {
+                    return Err(ZrleErr::PaletteOutOfRange);
+                }
+                *dst = pal[idx];
+            }
+        }
+        dst_off += stride;
+    }
+    Ok(())
+}
+
+fn apply_tile_packed_4bpp(fb: &mut Framebuffer, tile: Rect, pal_size: usize, bytes: &mut Bytes<'_>) -> Result<(), ZrleErr> {
+    let pal = bytes.palette::<16>(pal_size)?;
+    let width = usize::from(tile.width);
+    let row_bytes = width.div_ceil(2);
+    let pairs = width / 2;
+    let has_odd = width % 2 != 0;
+    let packed_all = bytes.take(row_bytes * usize::from(tile.height))?;
+    let stride = fb.stride();
+    let mut dst_off = fb.offset(tile.x, tile.y);
+    let pixels = fb.pixels_mut();
+    if pal_size == 16 && pairs * usize::from(tile.height) >= 512 {
+        let mut lut = [[0u8; 6]; 256];
+        for (hi, &p0) in pal.iter().enumerate() {
+            for (lo, &p1) in pal.iter().enumerate() {
+                lut[(hi << 4) | lo] = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]];
+            }
+        }
+        for packed in packed_all.chunks_exact(row_bytes) {
+            let row_dst = &mut pixels[dst_off..dst_off + width * BYTES_PER_PIXEL];
+            let (pair_dst, tail) = row_dst.split_at_mut(pairs * 6);
+            for (&b, dst) in packed[..pairs].iter().zip(pair_dst.as_chunks_mut::<6>().0) {
+                *dst = lut[usize::from(b)];
+            }
+            if has_odd {
+                tail.copy_from_slice(&pal[usize::from(packed[pairs] >> 4)]);
+            }
+            dst_off += stride;
+        }
+        return Ok(());
+    }
+    for packed in packed_all.chunks_exact(row_bytes) {
+        let row_dst = &mut pixels[dst_off..dst_off + width * BYTES_PER_PIXEL];
+        let (pair_dst, tail) = row_dst.split_at_mut(pairs * 6);
+        for (&b, dst) in packed[..pairs].iter().zip(pair_dst.as_chunks_mut::<6>().0) {
+            let (hi, lo) = (usize::from(b >> 4), usize::from(b & 0x0f));
+            if hi >= pal_size || lo >= pal_size {
+                return Err(ZrleErr::PaletteOutOfRange);
+            }
+            let (p0, p1) = (pal[hi], pal[lo]);
+            *dst = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]];
+        }
+        if has_odd {
+            let hi = usize::from(packed[pairs] >> 4);
+            if hi >= pal_size {
+                return Err(ZrleErr::PaletteOutOfRange);
+            }
+            tail.copy_from_slice(&pal[hi]);
+        }
+        dst_off += stride;
+    }
+    Ok(())
+}
+
+fn apply_tile_plain_rle(fb: &mut Framebuffer, tile: Rect, bytes: &mut Bytes<'_>, tile_buf: &mut [[u8; 3]]) -> Result<(), ZrleErr> {
+    let area = tile.area();
+    let dst = &mut tile_buf[..area];
+    let mut pos = 0;
+    while pos < area {
+        let rgb = bytes.cpixel()?;
+        let len = bytes.run_length()?;
+        if len > area - pos {
+            return Err(ZrleErr::RunOverflow);
+        }
+        if len == 1 {
+            dst[pos] = rgb;
+        } else {
+            dst[pos..pos + len].fill(rgb);
+        }
+        pos += len;
+    }
+    blit_tile(fb, tile, dst);
+    Ok(())
+}
+
+fn apply_tile_palette_rle(fb: &mut Framebuffer, tile: Rect, pal_size: usize, bytes: &mut Bytes<'_>, tile_buf: &mut [[u8; 3]]) -> Result<(), ZrleErr> {
+    let palette = bytes.palette::<128>(pal_size)?;
+    let area = tile.area();
+    let dst = &mut tile_buf[..area];
+    let mut pos = 0;
+    while pos < area {
+        let index = bytes.u8()?;
+        let idx = usize::from(index & 0x7f);
+        if idx >= pal_size {
+            return Err(ZrleErr::PaletteOutOfRange);
+        }
+        let rgb = palette[idx];
+        if index & 0x80 == 0 {
+            dst[pos] = rgb;
+            pos += 1;
+        } else {
+            let len = bytes.run_length()?;
+            if len > area - pos {
+                return Err(ZrleErr::RunOverflow);
+            }
+            dst[pos..pos + len].fill(rgb);
+            pos += len;
+        }
+    }
+    blit_tile(fb, tile, dst);
+    Ok(())
+}
+
+fn apply_tile(fb: &mut Framebuffer, tile: Rect, bytes: &mut Bytes<'_>, tile_buf: &mut [[u8; 3]]) -> Result<(), ZrleErr> {
     let subencoding = bytes.u8()?;
     match subencoding {
         // Raw CPIXELs, already in storage order.
-        0 => {
-            for row in tile.y..tile.y + tile.height {
-                let src = bytes.take(usize::from(tile.width) * CPIXEL)?;
-                fb.span_mut(tile.x, row, tile.width).copy_from_slice(src);
-            }
-        }
-        // One colour.
-        1 => fb.fill(&tile, bytes.cpixel()?)?,
+        0 => apply_tile_raw(fb, tile, bytes)?,
+        // One colour (already bounds-checked by apply_zrle).
+        1 => fb.fill_checked(tile, bytes.cpixel()?),
         // Packed palette: 1, 2 or 4 bits per index, each row padded to a whole byte.
-        2..=16 => {
-            let palette = bytes.palette(usize::from(subencoding))?;
-            let bits: u8 = match subencoding {
-                2 => 1,
-                3 | 4 => 2,
-                _ => 4,
-            };
-            let row_bytes = (usize::from(tile.width) * usize::from(bits)).div_ceil(8);
-            let mask = (1u8 << bits) - 1;
-            for row in tile.y..tile.y + tile.height {
-                let packed = bytes.take(row_bytes)?;
-                let span = fb.span_mut(tile.x, row, tile.width);
-                for (i, dst) in span.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut().enumerate() {
-                    let bit = i * usize::from(bits);
-                    // `bit % 8` is below 8, so the shift amount fits a u8.
-                    let shift = 8 - u8::try_from(bit % 8)? - bits;
-                    let index = (packed[bit / 8] >> shift) & mask;
-                    let rgb = palette.get(usize::from(index)).context("ZRLE palette index out of range")?;
-                    *dst = *rgb;
-                }
-            }
-        }
+        2 => apply_tile_packed_1bpp(fb, tile, bytes)?,
+        3 | 4 => apply_tile_packed_2bpp(fb, tile, usize::from(subencoding), bytes)?,
+        5..=16 => apply_tile_packed_4bpp(fb, tile, usize::from(subencoding), bytes)?,
         // Plain RLE: (CPIXEL, run length) pairs.
-        128 => {
-            let mut writer = TileWriter { tile, next: 0 };
-            while !writer.is_full() {
-                let rgb = bytes.cpixel()?;
-                let len = bytes.run_length()?;
-                writer.run(fb, rgb, len)?;
-            }
-        }
+        128 => apply_tile_plain_rle(fb, tile, bytes, tile_buf)?,
         // Palette RLE: an index with the top bit set is followed by a run length.
-        130..=255 => {
-            let palette = bytes.palette(usize::from(subencoding - 128))?;
-            let mut writer = TileWriter { tile, next: 0 };
-            while !writer.is_full() {
-                let index = bytes.u8()?;
-                let len = if index & 0x80 == 0 { 1 } else { bytes.run_length()? };
-                let rgb = palette.get(usize::from(index & 0x7f)).context("ZRLE palette index out of range")?;
-                writer.run(fb, *rgb, len)?;
-            }
-        }
-        other => bail!("invalid ZRLE subencoding {other}"),
+        130..=255 => apply_tile_palette_rle(fb, tile, usize::from(subencoding - 128), bytes, tile_buf)?,
+        other => return Err(ZrleErr::InvalidSubencoding(other)),
     }
     Ok(())
 }
@@ -600,5 +855,167 @@ mod unit {
         assert_eq!(reader.read(&mut input, (1, 1)).await.unwrap(), ServerMessage::SetColourMapEntries);
         assert_eq!(reader.read(&mut input, (1, 1)).await.unwrap(), ServerMessage::ServerCutText);
         assert_eq!(input, b"");
+    }
+
+    #[tokio::test]
+    async fn zrle_packed_palettes_handle_odd_edge_widths_and_ignore_padding_bits() {
+        // Width 67 = 64-px full tile + 3-px odd edge tile (tests 1bpp, 2bpp, 4bpp LUT & tails).
+        let mut fb = Framebuffer::new(67, 65);
+        let mut reader = MessageReader::new();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        let rect = fb.bounds();
+        let c: [[u8; 3]; 16] = std::array::from_fn(|i| {
+            let v = u8::try_from(i * 15).unwrap();
+            [v, 255 - v, v.wrapping_add(7)]
+        });
+
+        // 1bpp (subencoding 2): alternating pattern on 64x64, edge 3px with 1s in padding bits.
+        let mut tiles = Vec::new();
+        for &(tw, th) in &[(64usize, 64usize), (3, 64), (64, 1), (3, 1)] {
+            tiles.push(2);
+            tiles.extend_from_slice(&c[0]);
+            tiles.extend_from_slice(&c[1]);
+            for _ in 0..th {
+                if tw == 64 {
+                    tiles.extend_from_slice(&[0b1010_0101; 8]);
+                } else {
+                    // Pixels: 1, 0, 1; trailing 5 padding bits set to 1.
+                    tiles.push(0b1011_1111);
+                }
+            }
+        }
+        read_and_apply(&mut reader, &mut fb, &update(&[(rect, encoding::ZRLE, zrle(&mut encoder, &tiles))])).await.unwrap();
+        assert_eq!([pixel(&fb, 0, 0), pixel(&fb, 1, 0), pixel(&fb, 4, 0), pixel(&fb, 63, 63)], [c[1], c[0], c[0], c[1]]);
+        assert_eq!([pixel(&fb, 64, 0), pixel(&fb, 65, 0), pixel(&fb, 66, 64)], [c[1], c[0], c[1]]);
+
+        // 2bpp full 4-colour palette (LUT path) and 3-colour palette (checked path with padding bits).
+        for pal_size in [4u8, 3u8] {
+            let mut tiles = Vec::new();
+            for &(tw, th) in &[(64usize, 64usize), (3, 64), (64, 1), (3, 1)] {
+                tiles.push(pal_size);
+                for color in c.iter().take(usize::from(pal_size)) {
+                    tiles.extend_from_slice(color);
+                }
+                for _ in 0..th {
+                    if tw == 64 {
+                        // Indices: 0, 1, 2, (3 or 0)
+                        let b = if pal_size == 4 { 0b00_01_10_11 } else { 0b00_01_10_00 };
+                        tiles.extend_from_slice(&[b; 16]);
+                    } else {
+                        // Pixels: 2, 1, 0; low 2 padding bits set to 11 (must be ignored even when pal_size == 3).
+                        tiles.push(0b10_01_00_11);
+                    }
+                }
+            }
+            read_and_apply(&mut reader, &mut fb, &update(&[(rect, encoding::ZRLE, zrle(&mut encoder, &tiles))])).await.unwrap();
+            assert_eq!([pixel(&fb, 0, 0), pixel(&fb, 1, 0), pixel(&fb, 2, 0)], [c[0], c[1], c[2]]);
+            assert_eq!(pixel(&fb, 3, 0), if pal_size == 4 { c[3] } else { c[0] });
+            assert_eq!([pixel(&fb, 64, 64), pixel(&fb, 65, 64), pixel(&fb, 66, 64)], [c[2], c[1], c[0]]);
+        }
+
+        // 4bpp full 16-colour palette (256-entry LUT on 64x64 + direct tail on 3px edge with 0xf padding nibble).
+        let mut tiles = Vec::new();
+        for &(tw, th) in &[(64usize, 64usize), (3, 64), (64, 1), (3, 1)] {
+            tiles.push(16);
+            for color in &c {
+                tiles.extend_from_slice(color);
+            }
+            for _ in 0..th {
+                if tw == 64 {
+                    tiles.extend_from_slice(&[0x3e; 32]);
+                } else {
+                    // Pixels: 1, 12, 9; low nibble of second byte is padding (0xf).
+                    tiles.extend_from_slice(&[0x1c, 0x9f]);
+                }
+            }
+        }
+        read_and_apply(&mut reader, &mut fb, &update(&[(rect, encoding::ZRLE, zrle(&mut encoder, &tiles))])).await.unwrap();
+        assert_eq!([pixel(&fb, 0, 0), pixel(&fb, 1, 0), pixel(&fb, 62, 63), pixel(&fb, 63, 63)], [c[3], c[14], c[3], c[14]]);
+        assert_eq!([pixel(&fb, 64, 0), pixel(&fb, 65, 0), pixel(&fb, 66, 64)], [c[1], c[12], c[9]]);
+    }
+
+    #[tokio::test]
+    async fn zrle_rejects_out_of_range_palette_indices() {
+        for (width, height, tiles) in [
+            // 2bpp pal_size=3 with index 3 in full byte
+            (4u16, 4u16, vec![3, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0b00_01_10_11, 0, 0, 0]),
+            // 2bpp pal_size=3 with index 3 in trailing partial byte
+            (3u16, 4u16, vec![3, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0b00_01_11_00, 0, 0, 0]),
+            // 4bpp pal_size=5 with index 5 in low nibble
+            (4u16, 4u16, vec![5, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 5, 0, 0, 0x05, 0, 0, 0, 0, 0, 0, 0]),
+            // 4bpp pal_size=5 with index 6 in odd trailing pixel
+            (3u16, 4u16, vec![5, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 5, 0, 0, 0x01, 0x60, 0, 0, 0, 0, 0, 0]),
+            // Palette RLE pal_size=2 with index 2
+            (4u16, 4u16, vec![130, 1, 0, 0, 2, 0, 0, 2]),
+        ] {
+            let mut fb = Framebuffer::new(width, height);
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            let bounds = fb.bounds();
+            let bytes = update(&[(bounds, encoding::ZRLE, zrle(&mut encoder, &tiles))]);
+            let err = read_and_apply(&mut MessageReader::new(), &mut fb, &bytes).await.unwrap_err();
+            assert!(err.to_string().contains("palette index out of range"), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_large_zrle_and_raw_rectangles_across_wire_chunks() {
+        // 512x256 raw-tiled ZRLE with pseudo-random bytes exceeds WIRE_CHUNK (256 KiB) compressed.
+        let (w, h) = (512u16, 256u16);
+        let mut expected = Framebuffer::new(w, h);
+        let mut tiles = Vec::new();
+        let mut rng: u32 = 0x9e37_79b9;
+        for ty in (0..h).step_by(64) {
+            for tx in (0..w).step_by(64) {
+                tiles.push(0);
+                for y in ty..ty + 64 {
+                    for x in tx..tx + 64 {
+                        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let rgb = [u8::try_from(rng & 0xff).unwrap(), u8::try_from((rng >> 8) & 0xff).unwrap(), u8::try_from((rng >> 16) & 0xff).unwrap()];
+                        tiles.extend_from_slice(&rgb);
+                        expected.fill(&Rect::new(x, y, 1, 1), rgb).unwrap();
+                    }
+                }
+            }
+        }
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let zrle_payload = zrle(&mut encoder, &tiles);
+        assert!(zrle_payload.len() > WIRE_CHUNK, "fixture must span multiple WIRE_CHUNK reads");
+
+        let mut reader = MessageReader::new();
+        let mut fb = Framebuffer::new(w, h);
+        let bounds = fb.bounds();
+        read_and_apply(&mut reader, &mut fb, &update(&[(bounds, encoding::ZRLE, zrle_payload)])).await.unwrap();
+        assert_eq!(fb.pixels(), expected.pixels());
+        assert!(reader.wire.len() <= WIRE_CHUNK, "streaming ZRLE keeps wire buffer bounded");
+
+        // Multi-chunk RAW (> 256 KiB on wire: 512 * 256 * 4 = 512 KiB) + zero-size RAW rect.
+        let mut raw_payload = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for p in expected.pixels().as_chunks::<3>().0 {
+            raw_payload.extend_from_slice(&[p[0], p[1], p[2], 0xaa]);
+        }
+        let mut fb_raw = Framebuffer::new(w, h);
+        let msg = update(&[
+            (Rect::new(10, 10, 0, 10), encoding::RAW, vec![]),
+            (fb_raw.bounds(), encoding::RAW, raw_payload),
+        ]);
+        read_and_apply(&mut reader, &mut fb_raw, &msg).await.unwrap();
+        assert_eq!(fb_raw.pixels(), expected.pixels());
+        assert!(reader.wire.len() <= WIRE_CHUNK);
+    }
+
+    #[tokio::test]
+    async fn truncated_zrle_or_raw_stream_fails_cleanly() {
+        let fb = Framebuffer::new(64, 64);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let tiles = [vec![1], vec![9, 8, 7]].concat();
+        let mut bytes = update(&[(fb.bounds(), encoding::ZRLE, zrle(&mut encoder, &tiles))]);
+        bytes.truncate(bytes.len() - 3);
+        let mut input = &bytes[..];
+        assert!(MessageReader::new().read(&mut input, (64, 64)).await.is_err());
+
+        let mut raw = update(&[(fb.bounds(), encoding::RAW, vec![1; 64 * 64 * 4])]);
+        raw.truncate(raw.len() - 100);
+        let mut input = &raw[..];
+        assert!(MessageReader::new().read(&mut input, (64, 64)).await.is_err());
     }
 }
