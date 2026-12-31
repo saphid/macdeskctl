@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import subprocess
 import time
 
@@ -153,6 +154,7 @@ def observe(desktop, name, args, cancel):
             result = subprocess.run(
                 ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
                 input=png(image),
+                env={**os.environ, "OMP_THREAD_LIMIT": "2"},
                 capture_output=True,
                 check=True,
                 timeout=15,

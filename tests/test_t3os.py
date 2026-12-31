@@ -102,7 +102,7 @@ class Protocol(unittest.TestCase):
                         "inputSchema": {"type": "object", "properties": {}, "required": []},
                     },
                 )
-                for n in ["screen_info", "wait"]
+                for n in ["screen_info", "wait", "screenshot"]
             },
         )
         with patch.object(adapter.sys, "stdin", lines()):
@@ -144,3 +144,26 @@ class Protocol(unittest.TestCase):
         self.assertEqual(rows, [{"x": 47, "y": 20, "confidence": 0.8, "text": "Hello Mac"}])
         with self.assertRaises(ValueError):
             adapter.visual.checked_hit(rows + rows, None, None)
+
+    def test_null_optional_and_forbidden_fields(self):
+        self.assertEqual(
+            self.run_call({"region": None}, name="screenshot")["content"][0]["text"], "Linux only"
+        )
+        self.assertTrue(self.run_call({"host": None})["isError"])
+        self.assertTrue(self.run_call({"host": None}, ["studio"])["isError"])
+
+    def test_protocol_null_params(self):
+        import json
+        from unittest.mock import patch
+
+        replies = []
+        desktop = SimpleNamespace(TOOLS={}, send=replies.append)
+        stream = [
+            json.dumps({"method": method, "params": value, "id": i})
+            for i, (method, value) in enumerate([("tools/list", None), ("ping", None), ("tools/list", [])])
+        ]
+        with patch.object(adapter.sys, "stdin", stream):
+            adapter.serve(desktop, [], "/nonexistent")
+        self.assertTrue(replies[0]["result"]["tools"])
+        self.assertEqual(replies[1]["result"], {})
+        self.assertEqual(replies[2]["error"]["code"], -32602)

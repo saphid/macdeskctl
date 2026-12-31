@@ -188,6 +188,10 @@ def serve(desktop, hosts, executable):
                 or not all(k in args for k in schema["required"])
             ):
                 raise ValueError("Unexpected or missing arguments. No action sent.")
+            # Optional nulls mean omitted. Never discard an unknown host field.
+            args = {k: v for k, v in args.items() if v is not None or k in schema["required"]}
+            if any(args[k] is None for k in schema["required"]):
+                raise ValueError("Required arguments may not be null.")
             if job.stopped.is_set():
                 return
             if hosts and args.get("host") == "linux":
@@ -230,9 +234,17 @@ def serve(desktop, hosts, executable):
             if not isinstance(msg, dict):
                 continue
             rid, method, params = msg.get("id"), msg.get("method"), msg.get("params", {})
+            if params is None:
+                params = {}
             if not isinstance(params, dict):
-                if rid is not None:
-                    failure(rid, "Expected an object for params")
+                if type(rid) in (int, str):
+                    desktop.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "error": {"code": -32602, "message": "Expected an object for params"},
+                        }
+                    )
                 continue
             if method == "notifications/cancelled":
                 key = params.get("requestId")
@@ -296,7 +308,9 @@ def serve(desktop, hosts, executable):
             desktop.send({"jsonrpc": "2.0", "id": rid, "result": result})
     finally:
         with guard:
-            for job in pending.values():
+            for rid, job in pending.items():
+                if hasattr(desktop, "cancelled"):
+                    desktop.cancelled.add(rid)
                 job.cancel()
 
 

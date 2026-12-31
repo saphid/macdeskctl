@@ -36,3 +36,5 @@ done
 ```
 
 The original 0.0.8 test split a 200-character string 7/193 across two terminals after an overlapping click. The extension rejected the click and delivered 200/0 on four machines. The tests cover isolated X11, not concurrent human input or a fresh provider session. Upstream [also worked on the focus race](https://github.com/pingdotgg/t3os/pull/346). The adapter uses an internal module interface. Repeat the checks after T3OS upgrades.
+
+Run `python3 t3os/private_smoke.py` on the installed controller to verify a newly allocated private display. It starts with a cold region capture, checks DISPLAY and visual waits, and rejects Mac routing under the Linux-only server. T3OS reclaims the disposable private space on its normal schedule.

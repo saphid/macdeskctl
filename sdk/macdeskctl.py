@@ -1,6 +1,7 @@
 """Standard-library client for a controller running the Macdeskctl executable."""
 import base64
 import json
+import os
 import subprocess
 
 
@@ -12,6 +13,7 @@ class Mac:
     def call(self, action, **arguments):
         result = subprocess.run([self.executable, self.host, "call", action],
                                 input=json.dumps(arguments), text=True,
+                                env={k:v for k,v in os.environ.items() if k not in ("MACDESKCTL_HOST","BOOKSCREEN_HOST")},
                                 capture_output=True, timeout=105)
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "Macdeskctl disconnected")

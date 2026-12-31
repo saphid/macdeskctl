@@ -95,3 +95,7 @@ Run `cargo test --locked`, `cargo test --locked --manifest-path vendor/peephole/
 The client reuses our fork of [Aaron Roney's Peephole](https://github.com/twitchax/peephole/tree/bf017f61186b1313f569f15078e6d53ff094396e) under its [MIT license](vendor/peephole/LICENSE). Preserve that notice when redistributing. [Review history](REVIEW.md), [prior CLI](bookscreen/README.md) and [legacy T3 launcher](peephole/README.md) describe the earlier deployment. Their installers are for the earlier clients only.
 
 [Verification and known limits](VALIDATION.md) · [Agent routing note](routing.md)
+
+## T3OS
+
+The [desktop extension](t3os/README.md) adds local visual tools on T3OS. Its deployed Linux-only mode keeps private Linux input and shared Mac control on separate MCP servers. Use `desktop` for a T3OS thread's screen, and `macdeskctl` with an explicit target for a Mac.

@@ -82,7 +82,11 @@ try:
     read(9)
     send(10, "pointer", x=170, y=140, mask=0)
     read(10)
-    print("X11 crop, change wait, OCR, exact text click, key and button edges passed")
+    send(11, "scroll", x=180, y=110, direction="down", amount=1)
+    read(11)
+    send(12, "wait_gone", text="__unmatched_sentinel_5195__", timeout_ms=None)
+    assert json.loads(read(12)[0]["text"]) == []
+    print("X11 crop, waits, OCR click, key/button edges and scroll passed")
 finally:
     if window:
         window.terminate()
