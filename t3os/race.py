@@ -19,7 +19,7 @@ if os.environ.get("MACDESKCTL_TEST_DISPLAY") != os.environ["DISPLAY"] or int(os.
 wm = sp.Popen(["openbox"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 time.sleep(0.4)
 p = sp.Popen(
-    [sys.executable, str(adapter), "--mac", "studio"],
+    [sys.executable, str(adapter), "--linux-only"],
     stdin=sp.PIPE,
     stdout=sp.PIPE,
     text=True,
@@ -70,7 +70,7 @@ try:
     print(recv())
     send(2, "type_text", text="x" * 200)
     for i in range(150):
-        if os.path.getsize("a") >= 5:
+        if os.path.exists("a") and os.path.getsize("a") >= 5:
             break
         time.sleep(0.01)
     assert os.path.getsize("a") >= 5
@@ -83,3 +83,4 @@ try:
 finally:
     for proc in [*ts, p, wm]:
         proc.terminate()
+        proc.wait(timeout=4)

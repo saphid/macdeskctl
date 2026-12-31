@@ -54,6 +54,7 @@ pub async fn serve() -> Result<()> {
         let Some(line) = line else {
             if let Some((_, job)) = active {
                 job.abort();
+                let _ = job.await;
             }
             break;
         };
@@ -71,7 +72,9 @@ pub async fn serve() -> Result<()> {
                     .as_ref()
                     .is_some_and(|(key, _)| key == &msg["params"]["requestId"])
                 {
-                    active.take().unwrap().1.abort();
+                    let (_, job) = active.take().unwrap();
+                    job.abort();
+                    let _ = job.await;
                 }
                 continue;
             }

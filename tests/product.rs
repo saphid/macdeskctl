@@ -90,3 +90,28 @@ fn profile_upgrade_prefers_new_file_and_never_merges() {
     assert!(!hosts().status.success());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn immediately_reopen_after_worker_error() {
+    let root = std::env::temp_dir().join(format!("md-{}", std::process::id()));
+    let dir = root.join(".config/macdeskctl");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hosts.json"),
+        r#"{"studio":{"address":"127.0.0.1","credential":"invalid"}}"#,
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let result = Command::new(env!("CARGO_BIN_EXE_macdeskctl"))
+            .env("HOME", &root)
+            .env_remove("MACDESKCTL_HOST")
+            .env_remove("BOOKSCREEN_HOST")
+            .args(["studio", "status"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("op://VAULT/ITEM"), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

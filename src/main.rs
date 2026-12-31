@@ -166,10 +166,10 @@ async fn run() -> Result<()> {
         "connect" | "disconnect" if default_host.is_none() => {
             anyhow::bail!("Specify the target Mac, e.g. macdeskctl connect local")
         }
-        _ if !first.starts_with('-')
-            && let Some(host) = default_host =>
-        {
-            argv.insert(1, host.into_string().ok().context("Invalid default host")?)
+        _ if !first.starts_with('-') => {
+            if let Some(host) = default_host {
+                argv.insert(1, host.into_string().ok().context("Invalid default host")?);
+            }
         }
         _ => {}
     }

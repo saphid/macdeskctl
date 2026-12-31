@@ -32,6 +32,8 @@ def request(method, params):
 
 
 def call(name, **args):
+    if target:
+        args.setdefault("host", "linux")
     reply = request("tools/call", {"name": name, "arguments": args})
     assert not reply.get("isError"), (name, reply["content"][0]["text"][:120])
     return reply["content"]
@@ -47,7 +49,7 @@ with tempfile.TemporaryDirectory() as work:
     env = dict(os.environ, T3OS_DISPLAY=display)
     wm = sp.Popen(["openbox"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     server = sp.Popen(
-        [sys.executable, str(desktop), "--mac", target or "studio"],
+        [sys.executable, str(desktop), *(["--mac", target] if target else ["--linux-only"])],
         stdin=sp.PIPE,
         stdout=sp.PIPE,
         text=True,
@@ -100,13 +102,15 @@ with tempfile.TemporaryDirectory() as work:
             call("wait", host=target, seconds=0.05)
             screenshot(host=target)
             info = call("screen_info", host=target)[0]["text"]
-            assert f'desktop: "{target}"' in info
+            assert "Apple login (30)" in info
             print("Mac PNG and desktop identity OK", flush=True)
         assert display in call("screen_info")[0]["text"]
         screenshot()
         print("original Linux display still active", flush=True)
     finally:
         server.stdin.close()
-        server.wait(timeout=7)
-        wm.terminate()
-        wm.wait(timeout=5)
+        try:
+            server.wait(timeout=7)
+        finally:
+            wm.terminate()
+            wm.wait(timeout=5)

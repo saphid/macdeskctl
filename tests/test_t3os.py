@@ -58,8 +58,89 @@ class Desktop(unittest.TestCase):
         self.assertEqual(tools, original)
         for doc in docs:
             schema = doc["inputSchema"]
-            self.assertNotIn("host", schema["required"])
+            self.assertIn("host", schema["required"])
             if doc["name"] in adapter.SHARED:
-                self.assertEqual(schema["properties"]["host"]["enum"], ["studio"])
+                self.assertEqual(schema["properties"]["host"]["enum"], ["linux", "studio"])
             else:
-                self.assertNotIn("host", schema["properties"])
+                self.assertEqual(schema["properties"]["host"]["enum"], ["linux"])
+
+
+class Protocol(unittest.TestCase):
+    def run_call(self, arguments, hosts=(), name="screen_info", executable="/nonexistent"):
+        import json
+        import threading
+        from unittest.mock import patch
+
+        done = threading.Event()
+        replies = []
+
+        def send(reply):
+            replies.append(reply)
+            done.set()
+
+        def lines():
+            yield json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 123,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            self.assertTrue(done.wait(4))
+
+        native = SimpleNamespace(
+            session={"key": ""},
+            send=send,
+            content=lambda text: [{"type": "text", "text": text}],
+            TOOLS={
+                n: (
+                    lambda: "Linux only",
+                    {
+                        "name": n,
+                        "description": "test",
+                        "inputSchema": {"type": "object", "properties": {}, "required": []},
+                    },
+                )
+                for n in ["screen_info", "wait"]
+            },
+        )
+        with patch.object(adapter.sys, "stdin", lines()):
+            adapter.serve(native, list(hosts), executable)
+        self.assertEqual(len(replies), 1)
+        return replies[0]["result"]
+
+    def test_native_null_and_mac_isolation(self):
+        self.assertEqual(self.run_call(None)["content"][0]["text"], "Linux only")
+        self.assertTrue(self.run_call([])["isError"])
+        self.assertTrue(self.run_call({"host": "studio"})["isError"])
+        self.assertTrue(self.run_call({}, ["studio"])["isError"])
+        self.assertTrue(self.run_call({"host": "studio"}, ["studio"])["isError"])
+        self.assertEqual(self.run_call({"host": "studio"}, ["studio"], "wait")["content"][0]["text"], "ok")
+
+    def test_mac_process_errors_are_bounded(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "client"
+            exe.write_text("#!/bin/sh\necho broken\n")
+            exe.chmod(0o700)
+            self.assertTrue(self.run_call({"host": "studio"}, ["studio"], executable=str(exe))["isError"])
+            exe.write_text('#!/bin/sh\necho \'{"content":[{"type":"text","text":"Mac only"}]}\'\n')
+            self.assertEqual(
+                self.run_call({"host": "studio"}, ["studio"], executable=str(exe))["content"][0]["text"],
+                "Mac only",
+            )
+
+    def test_cancel_before_start(self):
+        job = adapter.Request()
+        job.cancel()
+        with self.assertRaisesRegex(RuntimeError, "Cancelled"):
+            job.remote("/nonexistent", {"name": "click", "arguments": {"host": "studio"}})
+
+    def test_ocr_coordinates_and_duplicates(self):
+        data = "5\t1\t1\t1\t1\t1\t10\t10\t30\t20\t99\tHello\n5\t1\t1\t1\t1\t2\t45\t10\t40\t20\t80\tMac"
+        rows = adapter.visual.lines(data)
+        self.assertEqual(rows, [{"x": 47, "y": 20, "confidence": 0.8, "text": "Hello Mac"}])
+        with self.assertRaises(ValueError):
+            adapter.visual.checked_hit(rows + rows, None, None)

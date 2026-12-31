@@ -6,10 +6,16 @@ import copy
 import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
 from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("visual", Path(__file__).with_name("visual.py"))
+visual = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(visual)
 
 DESKTOP = Path("/usr/local/lib/t3os/desktop_mcp.py")
 SHARED = {
@@ -22,28 +28,37 @@ SHARED = {
     "key",
     "scroll",
     "wait",
-}
+} | visual.EXTRA
 GUIDE = """
-Omit host for this thread's Linux desktop. For a shared Mac, pass its exact profile as host
+Use host=linux for this thread's Linux desktop. For a shared Mac, pass its exact profile as host
 on EVERY observation and action. Take a screenshot, confirm screen_info and warn before
 input. A Mac is never a private Linux display. Use the latest full screenshot coordinates.
 Check the effect of input before continuing. Never retry an uncertain action blindly.
-Use Macdeskctl directly for Mac OCR and crops. No remote launch, open_url or windows."""
+OCR, text targeting, region captures and waits work on both. No remote launch, open_url or windows."""
 
 
 def catalog(desktop, hosts):
     tools = []
-    for name, (_, original) in desktop.TOOLS.items():
+    definitions = {name: entry[1] for name, entry in desktop.TOOLS.items()}
+    definitions.update({schema["name"]: schema for schema in visual.schemas()})
+    for name, original in definitions.items():
         schema = copy.deepcopy(original)
+        if name == "screenshot":
+            schema["inputSchema"]["properties"]["region"] = visual.REGION
+        if not hosts:
+            tools.append(schema)
+            continue
+        schema["inputSchema"]["required"].append("host")
+        schema["inputSchema"]["properties"]["host"] = {"type": "string", "enum": ["linux"]}
         if name in SHARED:
             schema["inputSchema"]["properties"]["host"] = {
                 "type": "string",
-                "enum": hosts,
-                "description": "Shared Mac profile. Omit for the Linux desktop.",
+                "enum": ["linux", *hosts],
+                "description": "Choose linux or the exact shared Mac profile.",
             }
             note = {
                 "screen_info": "For a Mac returns desktop name and dimensions, no DISPLAY.",
-                "screenshot": "Mac screenshots have their own scale and no T3OS bar.",
+                "screenshot": "Optional region uses the full screenshot grid. Mac images have their own scale and no T3OS bar.",
                 "key": "On Mac use one chord, e.g. cmd+l or Return.",
                 "scroll": "Mac supports up and down only.",
                 "wait": "For either desktop, pause the caller for at most 30 seconds.",
@@ -66,10 +81,21 @@ def translate(name, args, hosts):
     if name == "drag":
         a = {"from": {"x": a["x1"], "y": a["y1"]}, "to": {"x": a["x2"], "y": a["y2"]}}
     elif name == "key":
-        keys = a["keys"].strip()
+        keys = re.sub(r"\s*\+\s*", "+", a["keys"].strip())
         if not keys or len(keys.split()) != 1:
             raise ValueError("Use one Mac chord at a time.")
-        a = {"combo": keys}
+        aliases = {
+            "prior": "pageup",
+            "next": "pagedown",
+            "kp_enter": "enter",
+            "control_l": "ctrl",
+            "shift_l": "shift",
+            "alt_l": "alt",
+            "super_l": "cmd",
+            "slash": "/",
+            "period": ".",
+        }
+        a = {"combo": "+".join(aliases.get(k.lower(), k) for k in keys.split("+"))}
     elif name == "scroll":
         direction, steps = a.pop("direction", "down"), a.pop("amount", 3)
         if direction not in ("up", "down") or type(steps) is not int or not 1 <= steps <= 100:
@@ -80,68 +106,120 @@ def translate(name, args, hosts):
     return {"name": name, "arguments": dict(a, host=host)}
 
 
+INPUT = {
+    "click",
+    "move",
+    "drag",
+    "key",
+    "type_text",
+    "scroll",
+    "launch",
+    "open_url",
+    "pointer",
+    "key_down",
+    "key_up",
+    "click_text",
+}
+
+
+class Request:
+    def __init__(self):
+        self.stopped = threading.Event()
+        self.child = None
+        self.lock = threading.Lock()
+
+    def cancel(self):
+        self.stopped.set()
+        with self.lock:
+            if self.child is not None:
+                self.child.terminate()
+
+    def remote(self, executable, action):
+        args = action["arguments"].copy()
+        host = args.pop("host")
+        # 'call' attaches to the same persistent per-profile session as MCP.
+        # One disposable CLI process per call keeps cancellation local to the request.
+        with self.lock:
+            if self.stopped.is_set():
+                raise RuntimeError("Cancelled")
+            self.child = subprocess.Popen(
+                [executable, host, "call", action["name"]],
+                stdin=subprocess.PIPE,
+                env={k: v for k, v in os.environ.items() if k not in ("MACDESKCTL_HOST", "BOOKSCREEN_HOST")},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        try:
+            out, err = self.child.communicate(json.dumps(args).encode(), timeout=105)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            self.child.wait()
+            raise RuntimeError("Mac timed out. Inspect before retrying input.") from None
+        if self.child.returncode:
+            raise RuntimeError(err.decode(errors="replace").strip()[:240] or "Mac session interrupted")
+        return json.loads(out)
+
+
 def serve(desktop, hosts, executable):
-    # Keep T3OS ownership, thread metadata and local call handling unchanged.
-    # Delegate Mac requests to the real Macdeskctl stdio transport, including cancellation.
-    backend = None
-    pending = set()
+    pending = {}
+    guard = threading.Lock()
     local_input = threading.Lock()
-
-    def local_call(rid, params):
-        # The T3OS mouse and keyboard have separate locks. A click can otherwise
-        # move focus halfway through type_text even though both calls return ok.
-        if params.get("name") not in {
-            "click",
-            "move",
-            "drag",
-            "key",
-            "type_text",
-            "scroll",
-            "launch",
-            "open_url",
-        }:
-            desktop.call(rid, params)
-        elif not local_input.acquire(blocking=False):
-            failure(rid, "Linux desktop is busy. Check focus before sending more input.")
-        else:
-            try:
-                desktop.call(rid, params)
-            finally:
-                local_input.release()
-
-    lock = threading.Lock()
+    schemas = {t["name"]: t for t in catalog(desktop, hosts)}
 
     def failure(rid, message):
         desktop.send(
             {
                 "jsonrpc": "2.0",
                 "id": rid,
-                "result": {
-                    "isError": True,
-                    "content": [{"type": "text", "text": message}],
-                },
+                "result": {"isError": True, "content": [{"type": "text", "text": message}]},
             }
         )
 
-    def relay(child):
+    def call(rid, params, job, locked):
         try:
-            for line in child.stdout:
-                response = json.loads(line)
-                rid = response.get("id")
-                with lock:
-                    if rid not in pending:
-                        continue
-                    pending.remove(rid)
-                desktop.send(response)
+            name = params["name"]
+            args = params.get("arguments")
+            if args is None:
+                args = {}
+            schema = schemas[name]["inputSchema"]
+            if (
+                not isinstance(args, dict)
+                or set(args) - set(schema["properties"])
+                or not all(k in args for k in schema["required"])
+            ):
+                raise ValueError("Unexpected or missing arguments. No action sent.")
+            if job.stopped.is_set():
+                return
+            if hosts and args.get("host") == "linux":
+                args = dict(args)
+                del args["host"]
+            if "host" in args:
+                action = translate(name, args, hosts)
+                if name == "wait":
+                    job.stopped.wait(min(30, max(0, args.get("seconds", 1))))
+                    result = {"content": desktop.content("ok")}
+                else:
+                    result = job.remote(executable, action)
+            else:
+                if hasattr(desktop, "calling"):
+                    desktop.calling.id = rid
+                if name in visual.EXTRA or (name == "screenshot" and "region" in args):
+                    value = visual.perform(desktop, name, args, job.stopped)
+                else:
+                    value = desktop.TOOLS[name][0](**args)
+                result = {"content": desktop.content(value)}
+        except Exception as error:  # noqa: BLE001 - native tools report failures as MCP results
+            result = {"isError": True, "content": desktop.content(str(error))}
         finally:
-            with lock:
-                lost = list(pending)
-                pending.clear()
-            for rid in lost:
-                failure(rid, "Macdeskctl stopped. Check the Mac before retrying.")
-
-    def write(msg):
-        print(json.dumps(msg), file=backend.stdin, flush=True)
+            if locked:
+                local_input.release()
+            with guard:
+                pending.pop(rid, None)
+                if hasattr(desktop, "cancelled"):
+                    desktop.cancelled.discard(rid)
+        # A client may send the next command as soon as it sees this response.
+        if not job.stopped.is_set():
+            desktop.send({"jsonrpc": "2.0", "id": rid, "result": result})
 
     try:
         for line in sys.stdin:
@@ -151,27 +229,43 @@ def serve(desktop, hosts, executable):
                 continue
             if not isinstance(msg, dict):
                 continue
-            method, rid = msg.get("method"), msg.get("id")
-            if rid is not None and type(rid) not in (int, str):
-                continue
-            params = msg.get("params") or {}
+            rid, method, params = msg.get("id"), msg.get("method"), msg.get("params", {})
             if not isinstance(params, dict):
                 if rid is not None:
                     failure(rid, "Expected an object for params")
                 continue
-            if method == "notifications/cancelled" and backend:
-                with lock:
-                    target = params.get("requestId")
-                    cancelled = type(target) in (int, str) and target in pending
-                    if cancelled:
-                        pending.remove(target)
-                if cancelled and backend.poll() is None:
-                    try:
-                        write(msg)
-                    except BrokenPipeError:
-                        pass
+            if method == "notifications/cancelled":
+                key = params.get("requestId")
+                with guard:
+                    if type(key) in (int, str) and key in pending:
+                        if hasattr(desktop, "cancelled"):
+                            desktop.cancelled.add(key)
+                        pending[key].cancel()
                 continue
-            if rid is None or not method:
+            if type(rid) not in (int, str):
+                continue
+            if method == "tools/call":
+                meta = params.get("_meta") or {}
+                if isinstance(meta, dict) and meta.get("threadId") and not desktop.session["key"]:
+                    desktop.session["key"] = re.sub(r"[^A-Za-z0-9-]", "", str(meta["threadId"]))[:64]
+                with guard:
+                    if rid in pending or len(pending) >= 24:
+                        failure(rid, "Duplicate ID or too many outstanding calls")
+                        continue
+                    args = params.get("arguments") or {}
+                    locked = False
+                    if (
+                        isinstance(args, dict)
+                        and isinstance(params.get("name"), str)
+                        and params["name"] in INPUT
+                        and (not hosts or args.get("host") == "linux")
+                    ):
+                        locked = local_input.acquire(blocking=False)
+                        if not locked:
+                            failure(rid, "Linux desktop is busy. Check focus before sending more input.")
+                            continue
+                    pending[rid] = job = Request()
+                threading.Thread(target=call, args=(rid, params, job, locked), daemon=True).start()
                 continue
             if method == "initialize":
                 info = (
@@ -182,106 +276,57 @@ def serve(desktop, hosts, executable):
                 result = {
                     "protocolVersion": params.get("protocolVersion", "2025-06-18"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "desktop", "version": "1"},
-                    "instructions": info + GUIDE + "\nMac profiles: " + ", ".join(hosts),
+                    "serverInfo": {"name": "desktop", "version": "2"},
+                    "instructions": info
+                    + (
+                        GUIDE + "\nMac profiles: " + ", ".join(hosts)
+                        if hosts
+                        else "\nLinux only. Use macdeskctl for a shared Mac. OCR, crops and visual waits are available here."
+                    ),
                 }
             elif method == "tools/list":
-                result = {"tools": catalog(desktop, hosts)}
+                result = {"tools": list(schemas.values())}
             elif method == "ping":
                 result = {}
-            elif method == "tools/call":
-                args = params.get("arguments", {})
-                if not isinstance(args, dict):
-                    failure(rid, "Expected an arguments object.")
-                    continue
-                if "host" not in args:
-                    threading.Thread(target=local_call, args=(rid, params), daemon=True).start()
-                    continue
-                try:
-                    name = params["name"]
-                    remote = translate(name, args, hosts)
-                    if name == "wait":
-                        # Only pause the caller. T3OS wait() never allocates a display.
-                        threading.Thread(
-                            target=desktop.call,
-                            args=(rid, {"name": "wait", "arguments": {"seconds": args.get("seconds", 1)}}),
-                            daemon=True,
-                        ).start()
-                        continue
-                    if backend is not None and backend.poll() is not None:
-                        raise RuntimeError("Macdeskctl stopped. Restart the adapter.")
-                    if backend is None:
-                        backend = subprocess.Popen(
-                            [executable, "mcp"],
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE,
-                            text=True,
-                        )
-                        write(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": 0,
-                                "method": "initialize",
-                                "params": {
-                                    "protocolVersion": "2025-06-18",
-                                    "capabilities": {},
-                                    "clientInfo": {"name": "desktop", "version": "1"},
-                                },
-                            }
-                        )
-                        if "result" not in json.loads(backend.stdout.readline()):
-                            raise RuntimeError("Macdeskctl initialization failed")
-                        write({"jsonrpc": "2.0", "method": "notifications/initialized"})
-                        threading.Thread(target=relay, args=(backend,), daemon=True).start()
-                    with lock:
-                        if backend.poll() is not None:
-                            raise RuntimeError("Macdeskctl stopped. Restart the adapter.")
-                        pending.add(rid)
-                    write({"jsonrpc": "2.0", "id": rid, "method": method, "params": remote})
-                except (
-                    KeyError,
-                    TypeError,
-                    AttributeError,
-                    ValueError,
-                    RuntimeError,
-                    OSError,
-                ) as exc:
-                    with lock:
-                        pending.discard(rid)
-                    failure(rid, str(exc))
-                continue
             else:
                 desktop.send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "error": {"code": -32601, "message": "Unknown method"},
-                    }
+                    {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown method"}}
                 )
                 continue
             desktop.send({"jsonrpc": "2.0", "id": rid, "result": result})
     finally:
-        if backend:
-            try:
-                backend.stdin.close()
-            except BrokenPipeError:
-                pass
-            try:
-                backend.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                backend.kill()
-                backend.wait()
+        with guard:
+            for job in pending.values():
+                job.cancel()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mac", action="append", default=[], help="allowed Mac profile (repeatable)")
+    parser.add_argument(
+        "--linux-only", action="store_true", help="Local T3OS tools with visual extensions, no remote actions"
+    )
     options = parser.parse_args()
-    if any(not name.strip() for name in options.mac):
-        parser.error("Expected a named Mac profile")
-    if not options.mac:
+    if options.linux_only and options.mac:
+        parser.error("Choose Linux only or opt-in mixed mode")
+    options.mac = list(dict.fromkeys(options.mac))
+    if not options.mac and not options.linux_only:
         os.execv(sys.executable, [sys.executable, str(DESKTOP)])
+    if any(
+        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)
+        or name in ("mcp", "hosts", "sessions", "connect", "disconnect", "local", "linux")
+        for name in options.mac
+    ):
+        parser.error("Expected a named remote Mac profile")
     spec = importlib.util.spec_from_file_location("desktop_mcp", DESKTOP)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    serve(module, options.mac, "macdeskctl")
+    executable = next(
+        (
+            str(p)
+            for p in (Path.home() / ".local/bin/macdeskctl", Path.home() / ".local/bin/bookscreen")
+            if p.is_file()
+        ),
+        None,
+    )
+    serve(module, options.mac, executable or shutil.which("macdeskctl") or "bookscreen")

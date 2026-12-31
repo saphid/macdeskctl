@@ -82,6 +82,35 @@ pub async fn request(
     args: Value,
     login: Option<(String, Zeroizing<String>)>,
 ) -> Result<Value> {
+    // Only safe observations may retry a closing worker. Never replay input.
+    let safe = login.is_none() && matches!(name, "screenshot" | "screen_info");
+    let result = request_once(host, name, &args, login).await;
+    if safe
+        && result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                )
+            })
+    {
+        sleep(Duration::from_millis(50)).await;
+        return request_once(host, name, &args, None).await;
+    }
+    result
+}
+
+async fn request_once(
+    host: &str,
+    name: &str,
+    args: &Value,
+    login: Option<(String, Zeroizing<String>)>,
+) -> Result<Value> {
     let path = socket(host)?;
     // Keep simultaneous callers from queuing stale input behind a long operation.
     let call_lock = fs::OpenOptions::new()
@@ -115,7 +144,12 @@ pub async fn request(
                     "Unknown Mac. Configure ~/.config/macdeskctl/hosts.json or use connect HOST --user USER --password-stdin"
                 );
             }
-            let mut child = Command::new(std::env::current_exe()?)
+            // Linux keeps the running image available even after an atomic upgrade.
+            #[cfg(target_os = "linux")]
+            let exe = PathBuf::from("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
+            let exe = std::env::current_exe()?;
+            let mut child = Command::new(exe)
                 .arg("__worker")
                 .arg(host)
                 .process_group(0)
@@ -154,10 +188,13 @@ pub async fn request(
     )
     .await
     .context("Session timed out. Inspect before retrying")??;
-    ensure!(
-        !line.is_empty(),
-        "Connection lost. Inspect before retrying input"
-    );
+    if line.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Connection lost. Inspect before retrying input",
+        )
+        .into());
+    }
     let value: Value = serde_json::from_str(&line)?;
     if let Some(msg) = value["error"].as_str() {
         bail!("{msg}")
@@ -209,10 +246,18 @@ pub async fn worker(host: &str) -> Result<()> {
         .truncate(false)
         .mode(0o600)
         .open(path.with_extension("lock"))?;
-    lock.try_lock().context("Session already exists")?;
+    for attempt in 0..=25 {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 25 => {
+                sleep(Duration::from_millis(20)).await
+            }
+            Err(e) => return Err(e).context("Session already exists"),
+        }
+    }
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
-    let _cleanup = Cleanup(path.clone());
+    let cleanup = Cleanup(path.clone());
     let mut mac = None;
     loop {
         let Ok(conn) = timeout(
@@ -267,13 +312,17 @@ pub async fn worker(host: &str) -> Result<()> {
                         | "key"
                 );
         let reply = result.unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
-        conn.get_mut()
-            .write_all(&serde_json::to_vec(&reply)?)
-            .await?;
-        conn.get_mut().write_all(b"\n").await?;
+        let mut bytes = serde_json::to_vec(&reply)?;
+        bytes.push(b'\n');
         if stop {
+            drop(listener);
+            drop(cleanup);
+            drop(mac);
+            drop(lock);
+            conn.get_mut().write_all(&bytes).await?;
             break;
         }
+        conn.get_mut().write_all(&bytes).await?;
     }
     Ok(())
 }
