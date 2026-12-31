@@ -63,7 +63,29 @@ The stream is consecutive PNG images sampled at up to the requested rate. It may
 
 ## Text
 
-Apple Vision on Mac and Tesseract on Linux read the default screenshot locally. `text` returns recognized lines, centers and confidence. `find`, `wait-text` and `wait-gone` use case-insensitive containment. `click-text` requires one exact case-insensitive line, checks confidence and compares the target pixels before clicking. OCR can misread a screen and does not identify control types or authorizations.
+Apple Vision on Mac reads native pixels. Tesseract on Linux uses a scaled full screen or a native crop. Recognition stays on the controller. `text` returns recognized lines, centers and confidence. `find`, `wait-text` and `wait-gone` use case-insensitive containment. `click-text` requires one exact case-insensitive line, checks confidence and compares the target pixels before clicking. OCR can misread a screen and does not identify control types or authorizations.
+
+## Choose the smallest useful observation
+
+Connect once before short waits. Pick an observation for the question.
+
+| Question | First observation | When to ask for more |
+| --- | --- | --- |
+| Is a particular label visible? | `find` with a short string | Inspect a crop if it misses or matches more than once |
+| Where am I? | `screenshot` with `max_edge=768` | A small crop for fine print, a default screenshot for exact pointing |
+| What does a panel say? | `text` with a region | Use a crop for layout, symbols and uncertain OCR |
+| Did a dialog change? | `wait_for_change` on the relevant rectangle | Capture that area once it settles |
+
+For text-only clients, use `find` or regional `text` directly. A missed OCR match is inconclusive. Do not infer that an operation worked just because a label stopped being recognized. The same rectangle applies to `text`, `find`, `wait_text` and `wait_gone`. Returned centers are always in the full default screenshot's coordinate space, including when OCR reads a crop. A preview's pixels are not click coordinates. Use the printed mapping and actual dimensions. `click_text` only accepts a whole-screen unique match.
+
+```sh
+macdeskctl connect studio
+macdeskctl studio screenshot overview.png --max-edge 768
+macdeskctl studio text --region 10 0 410 70
+macdeskctl studio find Settings --region 10 0 410 70
+```
+
+The equivalent MCP arguments for `find` are `{"host":"studio","text":"Settings","region":{"x":10,"y":0,"width":410,"height":70}}`. No server-side guess about model identity is needed. Use a small sequence of stills for visual changes. MCP does not define a standard inline video content block in the [2025-11-25 tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools).
 
 ## MCP and API
 

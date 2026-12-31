@@ -28,6 +28,21 @@ struct Cli {
     command: Action,
 }
 
+#[derive(clap::Args)]
+struct Crop {
+    /// Read only this part of the default screenshot. Results stay in screen space.
+    #[arg(long,num_args=4,value_names=["X","Y","WIDTH","HEIGHT"])]
+    region: Vec<u32>,
+}
+impl Crop {
+    fn value(&self) -> Value {
+        match self.region.as_slice() {
+            [x, y, width, height] => json!({"x":x,"y":y,"width":width,"height":height}),
+            _ => Value::Null,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// Open a session. To use a direct address[:port], supply a username and pipe the password.
@@ -97,20 +112,31 @@ enum Action {
         timeout_ms: u64,
     },
     /// Recognize visible lines locally, returning text, confidence and click coordinates
-    Text,
+    Text {
+        #[command(flatten)]
+        crop: Crop,
+    },
     /// Return lines containing text and their centers
-    Find { text: String },
+    Find {
+        text: String,
+        #[command(flatten)]
+        crop: Crop,
+    },
     /// Click only a unique, exact OCR line
     ClickText { text: String },
     /// Wait for a matching line to appear
     WaitText {
         text: String,
+        #[command(flatten)]
+        crop: Crop,
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
     /// Wait for matching text to disappear
     WaitGone {
         text: String,
+        #[command(flatten)]
+        crop: Crop,
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
@@ -235,15 +261,25 @@ async fn run() -> Result<()> {
         KeyDown { key } => ("key_down", json!({"key":key})),
         KeyUp { key } => ("key_up", json!({"key":key})),
         Wait { timeout_ms } => ("wait_for_change", json!({"timeout_ms":timeout_ms})),
-        Text => ("text", json!({})),
-        Find { text } => ("find", json!({"text":text})),
+        Text { crop } => ("text", json!({"region":crop.value()})),
+        Find { text, crop } => ("find", json!({"text":text,"region":crop.value()})),
         ClickText { text } => ("click_text", json!({"text":text})),
-        WaitText { text, timeout_ms } => {
-            ("wait_text", json!({"text":text,"timeout_ms":timeout_ms}))
-        }
-        WaitGone { text, timeout_ms } => {
-            ("wait_gone", json!({"text":text,"timeout_ms":timeout_ms}))
-        }
+        WaitText {
+            text,
+            timeout_ms,
+            crop,
+        } => (
+            "wait_text",
+            json!({"text":text,"timeout_ms":timeout_ms,"region":crop.value()}),
+        ),
+        WaitGone {
+            text,
+            timeout_ms,
+            crop,
+        } => (
+            "wait_gone",
+            json!({"text":text,"timeout_ms":timeout_ms,"region":crop.value()}),
+        ),
         Call { action } => {
             let args: Value = serde_json::from_str(&stdin_text()?)?;
             ensure!(args.is_object(), "Pass a JSON object on stdin");

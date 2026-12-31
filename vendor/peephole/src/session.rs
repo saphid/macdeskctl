@@ -35,6 +35,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::base::{Res, Void};
+use crate::rfb::handshake::{self as setup, Login, Negotiated};
 use crate::credentials::Credentials;
 use crate::framebuffer::{Framebuffer, Rect};
 use crate::rfb::{
@@ -250,6 +251,33 @@ impl Session {
     /// Starts connecting in the background.
     #[must_use]
     pub fn spawn(config: SessionConfig) -> Self {
+        Self::start(config, None)
+    }
+
+    /// Overlap a profile lookup with the public, Apple-only greeting and type selection.
+    /// Drops the socket on lookup failure. Reconnects use the normal handshake.
+    ///
+    /// # Errors
+    /// Returns a credential provider error, or refusal of Apple account login.
+    pub async fn apple_profile(host: String, port: u16, resolve: impl Future<Output = Res<Credentials>>) -> Res<Self> {
+        let prepare = async {
+            let mut tcp = dial(&host, port).await?;
+            let start = setup::negotiate(&mut tcp, Login::APPLE).await?;
+            Ok::<_, anyhow::Error>((tcp, start))
+        };
+        // The provider and network attempt are cancelled together on a terminal error.
+        let (credentials, first) = tokio::try_join!(resolve, async {
+            match timeout(HANDSHAKE_TIMEOUT, prepare).await {
+                Ok(Ok(pair)) => Ok(Some(pair)),
+                Ok(Err(e)) if e.is::<AuthError>() => Err(e),
+                _ => Ok(None), // No login attempted. Let the regular connection loop handle transport errors.
+            }
+        })?;
+        ensure!(credentials.username.is_some() && credentials.password.is_some(), "Mac account required");
+        Ok(Self::start(SessionConfig { host, port, credentials, view_only: false, idle: Idle::default() }, first))
+    }
+
+    fn start(config: SessionConfig, first: Option<(TcpStream, Negotiated)>) -> Self {
         let framebuffer = Arc::new(RwLock::new(Framebuffer::default()));
         let (frames_tx, frames) = watch::channel(0);
         let (state_tx, state) = watch::channel(State::Idle);
@@ -270,7 +298,7 @@ impl Session {
             activity: activity.clone(),
             refreshes: Mutex::default(),
         };
-        let task = tokio::spawn(run(config, shared, outgoing_rx));
+        let task = tokio::spawn(run(config, shared, outgoing_rx, first));
         Self {
             framebuffer,
             frames,
@@ -468,7 +496,7 @@ fn backoff(failures: u32) -> Duration {
     (Duration::from_millis(500) * 2u32.saturating_pow(failures.min(6))).min(MAX_BACKOFF)
 }
 
-async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver<Outgoing>) {
+async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver<Outgoing>, mut first: Option<(TcpStream, Negotiated)>) {
     let mut failures = 0;
     loop {
         if shared.activity.borrow().idle_for(config.idle.disconnect) {
@@ -483,7 +511,7 @@ async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver
         }
         shared.state.send_replace(State::Connecting);
         let mut connected = false;
-        let error = match connection(&config, &shared, &mut outgoing, &mut connected).await {
+        let error = match connection(&config, &shared, &mut outgoing, &mut connected, first.take()).await {
             Ok(()) => {
                 info!(after = ?config.idle.disconnect, "disconnected: no tool has called");
                 continue;
@@ -551,16 +579,8 @@ async fn until_idle(activity: &watch::Sender<Activity>, period: Duration) {
     }
 }
 
-/// One connection, from dial to failure, or `Ok` once no tool has used it for
-/// [`Idle::disconnect`].
-async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc::Receiver<Outgoing>, connected: &mut bool) -> Res<()> {
-    // A new connection streams from its first frame.
-    shared.activity.send_if_modified(|a| {
-        a.paused = false;
-        false
-    });
-    let (host, port) = (config.host.as_str(), config.port);
-    let mut tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+async fn dial(host: &str, port: u16) -> Res<TcpStream> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
         .map_err(|_| anyhow!("timed out connecting to {host}:{port}"))?
         .with_context(|| format!("cannot connect to {host}:{port}"))?;
@@ -568,9 +588,26 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE).with_interval(KEEPALIVE_INTERVAL);
     socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
 
-    let done = timeout(HANDSHAKE_TIMEOUT, handshake(&mut tcp, &config.credentials))
-        .await
-        .map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
+    Ok(tcp)
+}
+
+async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc::Receiver<Outgoing>, connected: &mut bool, first: Option<(TcpStream, Negotiated)>) -> Res<()> {
+    // A new connection streams from its first frame.
+    shared.activity.send_if_modified(|a| {
+        a.paused = false;
+        false
+    });
+    let (host, port) = (config.host.as_str(), config.port);
+    let (mut tcp, start) = match first {
+        Some((tcp, start)) => (tcp, Some(start)),
+        None => (dial(host, port).await?, None),
+    };
+    let done = timeout(HANDSHAKE_TIMEOUT, async {
+        match start {
+            Some(start) => setup::finish(&mut tcp, start, &config.credentials).await,
+            None => handshake(&mut tcp, &config.credentials).await,
+        }
+    }).await.map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
     {

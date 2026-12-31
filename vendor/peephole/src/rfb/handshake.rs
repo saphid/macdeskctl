@@ -103,15 +103,48 @@ pub struct Handshake {
 /// On I/O failure or a malformed server, and with an [`AuthError`] when the login is refused or no
 /// supplied credential fits what the server offers.
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, credentials: &Credentials) -> Res<Handshake> {
+    let start = negotiate(stream, Login::from(credentials)).await?;
+    finish(stream, start, credentials).await
+}
+
+/// Whether an account or password is available. Negotiation never needs the secret.
+#[derive(Clone, Copy)]
+pub(crate) struct Login {
+    account: bool,
+    password: bool,
+}
+
+impl Login {
+    pub(crate) const APPLE: Self = Self { account: true, password: true };
+}
+
+impl From<&Credentials> for Login {
+    fn from(creds: &Credentials) -> Self {
+        Self { account: creds.username.is_some(), password: creds.password.is_some() }
+    }
+}
+
+pub(crate) struct Negotiated {
+    version: Version,
+    apple: bool,
+    security: u8,
+}
+
+pub(crate) async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, login: Login) -> Res<Negotiated> {
     let mut greeting = [0u8; 12];
     stream.read_exact(&mut greeting).await.context("reading the server's RFB greeting")?;
-    if credentials.username.is_some() && &greeting != APPLE_GREETING {
+    if login.account && &greeting != APPLE_GREETING {
         return Err(AuthError("expected Apple Screen Sharing".into()).into());
     }
     let version = Version::negotiate(&greeting)?;
     stream.write_all(version.greeting()).await?;
 
-    let security = choose_security(stream, version, credentials).await?;
+    let security = choose_security(stream, version, login).await?;
+    Ok(Negotiated { version, apple: &greeting == APPLE_GREETING, security })
+}
+
+pub(crate) async fn finish<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, start: Negotiated, credentials: &Credentials) -> Res<Handshake> {
+    let Negotiated { version, apple, security } = start;
     authenticate(stream, version, security, credentials).await?;
 
     // ClientInit: shared, so we never kick another viewer (or the person at the Mac) off.
@@ -119,14 +152,14 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, creden
     let init = read_server_init(stream).await.context("reading ServerInit")?;
     Ok(Handshake {
         version,
-        apple: &greeting == APPLE_GREETING,
+        apple,
         security,
         init,
     })
 }
 
 /// Reads what the server offers and picks the strongest type our credentials can satisfy.
-async fn choose_security<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, version: Version, credentials: &Credentials) -> Res<u8> {
+async fn choose_security<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, version: Version, login: Login) -> Res<u8> {
     if version == Version::V3_3 {
         // 3.3 servers choose for us.
         let chosen = stream.read_u32().await.context("reading the security type")?;
@@ -145,15 +178,14 @@ async fn choose_security<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, vers
     }
     let mut offered = vec![0u8; usize::from(count)];
     stream.read_exact(&mut offered).await?;
-    let chosen = pick_security(&offered, credentials)?;
+    let chosen = pick_security(&offered, login)?;
     stream.write_all(&[chosen]).await?;
     Ok(chosen)
 }
 
 /// Apple's login when we have a username and password, then the VNC password, then None.
-fn pick_security(offered: &[u8], credentials: &Credentials) -> Res<u8> {
-    let has_user = credentials.username.is_some();
-    let has_password = credentials.password.is_some();
+fn pick_security(offered: &[u8], login: impl Into<Login>) -> Res<u8> {
+    let Login { account: has_user, password: has_password } = login.into();
     if has_user && !(has_password && offered.contains(&security::ARD)) {
         return Err(AuthError("Apple account login required; refusing fallback".into()).into());
     }

@@ -165,3 +165,29 @@ async fn first_frame_slower_than_pause_is_still_active_work() {
     assert_eq!(pixel(&client, MARK), [120; 3]);
     peer.abort();
 }
+
+#[tokio::test]
+async fn profile_lookup_and_negotiation_overlap_but_failed_lookup_sends_no_login() {
+    use tokio::{io::{AsyncReadExt as _, AsyncWriteExt as _},net::TcpListener,sync::oneshot,time::timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"RFB 003.889\n").await.unwrap();
+        let mut greeting = [0; 12];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"RFB 003.008\n");
+        stream.write_all(&[3, 1, 2, 30]).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 30);
+        tx.send(()).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    });
+    let lookup = async {
+        rx.await.unwrap();
+        anyhow::bail!("provider unavailable")
+    };
+    let result = timeout(WAIT, Session::apple_profile("127.0.0.1".into(), port, lookup)).await.unwrap();
+    assert_eq!(result.err().unwrap().to_string(), "provider unavailable");
+    timeout(WAIT, peer).await.unwrap().unwrap();
+}

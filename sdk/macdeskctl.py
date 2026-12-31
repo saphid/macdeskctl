@@ -22,8 +22,8 @@ class Mac:
     def screenshot(self, **options):
         return base64.b64decode(self.call("screenshot", **options)[0]["data"], validate=True)
 
-    def find(self, text):
-        return json.loads(self.call("find", text=text)[0]["text"])
+    def find(self, text, **options):
+        return json.loads(self.call("find", text=text, **options)[0]["text"])
 
     def click(self, x, y):
         return self.call("click", x=x, y=y)

@@ -23,3 +23,29 @@ Two pairs of Forgebook loopback runs compared the installed CLI against a releas
 An intentionally oversized Unix socket path reproduced a pre-bind worker failure. Wall time dropped from 3.28 seconds to 28 ms on one Mac. The 1Password lookup happens after binding. An early-exit check cannot address slow authentication.
 
 Linux still uses PNG input for Tesseract. Binary PPM produced identical test labels but did not improve the measured live search time. Text wait timeouts cancel the OCR process instead of waiting for it to finish.
+
+## Connection and model evidence — 31 December 2026
+
+A temporary instrumented build measured process start, credential lookup, TCP, protocol negotiation, login, initialization and first framebuffer receipt. It recorded times and dimensions only. The production build contains no tracing of credentials or screen contents. Clients used the existing profiles and connections were closed between trials.
+
+**Cold start**. On the two faster Macs, resolving the credential usually took about two seconds. The new path overlaps that operation with TCP setup and the Apple-only public greeting and login type selection. It does not cache secrets or change the cryptographic exchange. Refusal fails closed. A mock peer test verifies that negotiation occurs while lookup is pending and that a failed lookup transmits no login response.
+
+The following times are CLI start to successful status in seconds, measured on Forgebook. Order per target was old, new, new, old, old, new. Both candidates had the same display and keychain settings. Live screen content and load were uncontrolled.
+
+| Target | Before | After | Median change |
+| --- | --- | --- | --- |
+| Forgebook loopback | 4.424, 3.628, 3.797 | 3.727, 3.298, 3.665 | 3.797 to 3.665 |
+| Corebook | 5.806, 4.202, 4.581 | 4.170, 4.443, 3.667 | 4.581 to 4.170 |
+
+This small sample supports a modest improvement. It does not establish a precise fleet-wide percentage. On Relaybook, one baseline was 29.73 s, including 24.75 s from the initial frame request to the first applied frame. Two diagnostic runs timed out in negotiation. The new build connected in 27.23 s once. Relaybook reported a CPU speed limit of 25%. There is no reliable before/after comparison there.
+
+**Protocol experiments**. Changing preferred encoding order did not give consistent evidence of a win. A diagnostic 320 × 180 initial request got a roughly 322 × 182 update on Forgebook and Corebook. On Corebook the data read stage fell from 842 ms to 13 ms in one comparison, but the server still took 754 ms to start sending it. A partial frame is not a desktop overview. Production still waits for the full initial screen. Shrinking a preview reduces the model payload and does not reduce that initial network transfer.
+
+**Progressive disclosure**. On the same test area (410 × 70 in default screenshot pixels), four observations per mode with the first excluded gave the following results. Each pair compares a full screen with one small region, so the region answers a narrower question.
+
+| Controller | Full OCR median / JSON bytes | Region median / JSON bytes |
+| --- | --- | --- |
+| Forgebook | 114 ms / 4555 | 33 ms / 166 |
+| lxso1 | 1146 ms / 6157 | 173 ms / 388 |
+
+A Forgebook 768-pixel preview was about 198 KB versus 663 KB for the default PNG. PNG bytes are not model token counts. In separate blind image-view trials on one synthetic table, Neon and Opus 5.6 both read the target row at 384 pixels but expressed uncertainty about digits. Both read it clearly at 768 pixels and from a narrow crop. Neon estimated the 768-pixel button center about nine pixels above its actual position. This is a practical starting point, not a universal model benchmark. Live stdio MCP tests on Mac and Linux verified the 20-tool catalog, a 768-pixel preview and crop OCR coordinates. No live desktop input was sent.

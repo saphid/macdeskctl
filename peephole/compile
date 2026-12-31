@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 opts=(-oBatchMode=yes -oStrictHostKeyChecking=yes)
 tree=$(git rev-parse HEAD:vendor/peephole)
-[[ $tree == 0b0340d934687b4e24143ac3cf4c540da3e1b9dd ]] || { echo "Unexpected Peephole tree" >&2; exit 1; }
+[[ $tree == 68b5fe1adfc0960a091bb4623c16cc37d634e702 ]] || { echo "Unexpected Peephole tree" >&2; exit 1; }
 git diff --quiet HEAD -- vendor/peephole || { echo "Uncommitted vendor changes" >&2; exit 1; }
 script=$(ssh "${opts[@]}" corebook 'p=$(mktemp); cat > "$p" && echo "$p"' < peephole/build-source)
 [[ $script =~ ^/[a-zA-Z0-9_./-]+$ ]]

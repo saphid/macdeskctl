@@ -90,7 +90,7 @@ pub async fn serve() -> Result<()> {
                     "protocolVersion":protocol,
                     "capabilities":{"tools":{}},
                     "serverInfo":{"name":"macdeskctl","version":env!("CARGO_PKG_VERSION")},
-                    "instructions":"Control a Mac via Screen Sharing. Use hosts to list profiles. Start with a screenshot. Default screenshot pixels are click coordinates. Check focus before typing. Recheck after any error."
+                    "instructions":"Control a Mac via Screen Sharing. Use hosts to list profiles. Connect first on a cold session. Use find for known labels, screenshot with max_edge 768 for layout, then a small region for detail. Text-only clients can use text. OCR can miss text. Use default full screenshot pixels or OCR centers for clicks. Check focus before typing and recheck after errors."
                 })
             }
             "ping" => json!({}),

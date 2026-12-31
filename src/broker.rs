@@ -215,28 +215,21 @@ async fn request_once(
 }
 
 async fn connect(host: &str, provided: &str) -> Result<Mac> {
-    let (address, port, creds) = if provided.is_empty() {
+    if provided.is_empty() {
         let p = config::profiles()?
             .remove(host)
             .context("Unknown Mac profile")?;
-        let addr = p.address.clone();
-        let port = p.port.unwrap_or(5900);
-        (addr, port, p.resolve().await?)
-    } else {
-        let (user, password) = provided.split_once('\n').context("Missing login")?;
-        let (addr, port) = split_host(if host == "local" { "127.0.0.1" } else { host })?;
-        (
-            addr,
-            port,
-            config::credentials(user.to_owned(), password.to_owned())?,
-        )
-    };
-    if host == "local" {
-        ensure!(
-            address == "127.0.0.1" || address == "::1",
-            "local must use loopback"
-        );
+        if host == "local" {
+            ensure!(
+                p.address == "127.0.0.1" || p.address == "::1",
+                "local must use loopback"
+            );
+        }
+        return Mac::from_profile(p).await;
     }
+    let (user, password) = provided.split_once('\n').context("Missing login")?;
+    let (address, port) = split_host(if host == "local" { "127.0.0.1" } else { host })?;
+    let creds = config::credentials(user.to_owned(), password.to_owned())?;
     Mac::connect(address, port, creds).await
 }
 

@@ -57,13 +57,27 @@ pub async fn tesseract(cmd: &mut tokio::process::Command, png: &[u8]) -> Result<
 
 pub async fn read(
     fb: peephole::framebuffer::Framebuffer,
+    native: bool,
 ) -> Result<(Vec<Hit>, peephole::framebuffer::Framebuffer)> {
-    use peephole::screenshot::DEFAULT_MAX_EDGE;
+    let edge = if native {
+        u32::from(fb.width().max(fb.height()))
+    } else {
+        peephole::screenshot::DEFAULT_MAX_EDGE
+    };
     #[cfg(target_os = "macos")]
     {
         tokio::task::spawn_blocking(move || {
-            let (rgb, w, h) = peephole::screenshot::recognition_rgb(&fb, DEFAULT_MAX_EDGE)?;
-            Ok((recognize(&rgb, w, h)?, fb))
+            let hits = if native {
+                ensure!(
+                    fb.pixels().iter().any(|&c| c > 8),
+                    "Blank frame. Check the display."
+                );
+                recognize(fb.pixels(), fb.width().into(), fb.height().into())?
+            } else {
+                let (rgb, w, h) = peephole::screenshot::recognition_rgb(&fb, edge)?;
+                recognize(&rgb, w, h)?
+            };
+            Ok((hits, fb))
         })
         .await?
     }
@@ -71,8 +85,8 @@ pub async fn read(
     {
         use peephole::screenshot::{ScreenSpace, render};
         let (png, fb) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let space = ScreenSpace::new(fb.width(), fb.height(), DEFAULT_MAX_EDGE);
-            let shot = render(&fb, &space, None, DEFAULT_MAX_EDGE)?;
+            let space = ScreenSpace::new(fb.width(), fb.height(), edge);
+            let shot = render(&fb, &space, None, edge)?;
             ensure!(!shot.black, "Blank frame. Check the display.");
             Ok((shot.png, fb))
         })

@@ -186,6 +186,14 @@ impl Framebuffer {
         Ok(())
     }
 
+    /// A standalone image for processing a region without cloning the whole frame.
+    ///
+    /// # Errors
+    /// When the region lies outside this frame.
+    pub fn cropped(&self, rect: &Rect) -> crate::base::Res<Self> {
+        Ok(Self { width: rect.width, height: rect.height, pixels: self.crop(rect)? })
+    }
+
     /// The pixels of `rect`, row by row.
     ///
     /// # Errors

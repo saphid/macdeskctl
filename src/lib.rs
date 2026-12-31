@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use peephole::credentials::Credentials;
 use peephole::{
-    framebuffer::Framebuffer,
+    framebuffer::{Framebuffer, Rect},
     mcp::Peephole,
     screenshot::{DEFAULT_MAX_EDGE, Region, ScreenSpace},
     session::{Idle, Session, SessionConfig},
@@ -75,6 +75,16 @@ pub fn text_budget(args: &Value) -> Duration {
     Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000).min(60000))
 }
 
+fn project(hits: &mut [ocr::Hit], area: Rect, space: &ScreenSpace) {
+    let map = |offset: u16, v: u32, max: u32| {
+        (((f64::from(offset) + f64::from(v)) / space.scale).floor() as u32).min(max - 1)
+    };
+    for hit in hits {
+        hit.x = map(area.x, hit.x, space.width);
+        hit.y = map(area.y, hit.y, space.height);
+    }
+}
+
 impl Mac {
     pub async fn connect(address: String, port: u16, credentials: Credentials) -> Result<Self> {
         ensure!(
@@ -88,7 +98,23 @@ impl Mac {
             view_only: false,
             idle: Idle::default(),
         }));
-        session.ready(Duration::from_secs(40)).await?;
+        Self::from_session(session, Duration::from_secs(40)).await
+    }
+
+    pub async fn from_profile(profile: config::Profile) -> Result<Self> {
+        let started = tokio::time::Instant::now();
+        let session = Session::apple_profile(
+            profile.address.clone(),
+            profile.port.unwrap_or(5900),
+            profile.resolve(),
+        )
+        .await?;
+        let remaining = Duration::from_secs(40).saturating_sub(started.elapsed());
+        Self::from_session(Arc::new(session), remaining).await
+    }
+
+    async fn from_session(session: Arc<Session>, remaining: Duration) -> Result<Self> {
+        session.ready(remaining).await?;
         Ok(Self {
             client: Peephole::new(session.clone(), DEFAULT_MAX_EDGE),
             session,
@@ -112,25 +138,56 @@ impl Mac {
         } else {
             required(args, "text")?.trim().to_lowercase()
         };
+        let region =
+            serde_json::from_value::<Option<peephole::mcp::RegionParam>>(args["region"].clone())?
+                .map(Region::from);
+        ensure!(
+            action != "click_text" || region.is_none(),
+            "Scope find to a region, then use its full-screen coordinates. click_text requires a unique match across the screen."
+        );
         if matches!(action, "wait_text" | "wait_gone") {
             let budget = text_budget(args);
-            return timeout(budget, self.recognize(action, &query))
+            return timeout(budget, self.recognize(action, &query, region))
                 .await
                 .context("Text condition timed out")?;
         }
-        self.recognize(action, &query).await
+        self.recognize(action, &query, region).await
     }
 
-    async fn recognize(&self, action: &str, query: &str) -> Result<Value> {
+    async fn recognize(&self, action: &str, query: &str, region: Option<Region>) -> Result<Value> {
         loop {
             self.session.ready(Duration::from_secs(15)).await?;
             let bounds = self.session.framebuffer().bounds();
+            let space = ScreenSpace::new(bounds.width, bounds.height, DEFAULT_MAX_EDGE);
+            let area = match region {
+                Some(r) => space.to_framebuffer_rect(&r)?,
+                None => bounds,
+            };
             ensure!(
-                self.session.freshen(bounds, Duration::from_secs(5)).await?,
+                self.session.freshen(area, Duration::from_secs(5)).await?,
                 "Stale frame"
             );
-            let fb = self.session.framebuffer().clone();
-            let (hits, original) = ocr::read(fb).await?;
+            let fb = {
+                let current = self.session.framebuffer();
+                ensure!(
+                    current.bounds() == bounds,
+                    "Display changed during recognition"
+                );
+                if region.is_some() {
+                    current.cropped(&area)?
+                } else {
+                    current.clone()
+                }
+            };
+            let native = cfg!(target_os = "macos") || region.is_some();
+            let (mut hits, original) = ocr::read(fb, native).await?;
+            if native {
+                project(&mut hits, area, &space);
+            }
+            ensure!(
+                self.session.framebuffer().bounds() == bounds,
+                "Display changed during recognition"
+            );
             let matches: Vec<_> = hits
                 .into_iter()
                 .filter(|h| {
@@ -161,7 +218,7 @@ impl Mac {
             }
             // Only a failed text wait reaches this point. Avoid running OCR on
             // unchanged pixels, including updates with no visible differences.
-            while *self.session.framebuffer() == original {
+            while self.session.framebuffer().matches(&area, original.pixels()) {
                 sleep(Duration::from_millis(150)).await;
                 self.session.ready(Duration::from_secs(15)).await?;
             }
@@ -253,12 +310,23 @@ pub fn tools() -> Vec<Value> {
             props[field] = json!({"type":if name=="pointer"{"integer"}else{"string"}});
             required.push(field);
         }
+        if matches!(name, "text" | "find" | "wait_text" | "wait_gone") {
+            props["region"] = json!({"type":"object","description":"Optional crop in default screenshot pixels. OCR returns full-screen centers.","properties":{
+                "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
+                "width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},
+                "required":["x","y","width","height"]});
+        }
         if name.starts_with("wait_") {
             props["timeout_ms"] = json!({"type":"integer","minimum":0,"maximum":60000});
         }
         tools.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required}}));
     }
     for t in &mut tools {
+        if t["name"] == "screenshot" {
+            t["description"] = json!(
+                "Use max_edge 768 for layout, region for detail, or omit both for direct click coordinates. For text-only clients use find or text instead."
+            );
+        }
         if t["name"] == "scroll" {
             t["description"] = json!("Scroll vertically at x,y. Positive dy scrolls down.");
             t["inputSchema"]["properties"]
@@ -282,6 +350,29 @@ pub fn tools() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regions_are_optional_and_read_only() {
+        for t in tools() {
+            let schema = &t["inputSchema"];
+            let optional = matches!(
+                t["name"].as_str(),
+                Some("text" | "find" | "wait_text" | "wait_gone")
+            );
+            if optional {
+                assert!(schema["properties"]["region"].is_object());
+                assert!(
+                    !schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("region"))
+                );
+            }
+            if t["name"] == "click_text" {
+                assert!(schema["properties"]["region"].is_null());
+            }
+        }
+    }
+
     #[test]
     fn every_tool_requires_a_target() {
         let list = tools();
@@ -329,5 +420,37 @@ mod targeting {
         let mut edited = fb.clone();
         edited.fill(&edited.bounds(), [10, 20, 30]).unwrap();
         assert!(checked_target(&[hit()], &fb, &edited).is_err());
+    }
+}
+
+#[cfg(test)]
+mod discovery {
+    use super::*;
+    #[test]
+    fn cropped_ocr_offsets_retina_coordinates_and_clamps_edges() {
+        let space = ScreenSpace::new(3136, 2000, 1568);
+        let area = Rect::new(200, 400, 400, 200);
+        let mut hits = vec![ocr::Hit {
+            text: "test".into(),
+            x: 100,
+            y: 60,
+            confidence: 1.,
+        }];
+        project(&mut hits, area, &space);
+        assert_eq!((hits[0].x, hits[0].y), (150, 230));
+        hits[0].x = 3136;
+        hits[0].y = 2000;
+        project(&mut hits, Rect::new(0, 0, 3136, 2000), &space);
+        assert_eq!((hits[0].x, hits[0].y), (1567, 999));
+    }
+    #[test]
+    fn cropped_wait_ignores_changes_outside_its_area() {
+        let mut fb = Framebuffer::new(100, 80);
+        let area = Rect::new(10, 20, 30, 40);
+        let sample = fb.cropped(&area).unwrap();
+        fb.fill(&Rect::new(0, 0, 4, 4), [255, 0, 0]).unwrap();
+        assert!(fb.matches(&area, sample.pixels()));
+        fb.fill(&Rect::new(20, 30, 1, 1), [1, 2, 3]).unwrap();
+        assert!(!fb.matches(&area, sample.pixels()));
     }
 }
