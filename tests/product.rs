@@ -6,7 +6,7 @@ use std::{
 
 #[test]
 fn discovery_is_offline_and_bad_calls_leave_session_usable() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_bookscreen"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_macdeskctl"))
         .arg("mcp")
         .env_remove("HOME")
         .stdin(Stdio::piped())
@@ -30,7 +30,7 @@ fn discovery_is_offline_and_bad_calls_leave_session_usable() {
     };
     assert_eq!(
         call(1, "initialize", json!({"protocolVersion":"2025-06-18"}))["serverInfo"]["name"],
-        "bookscreen"
+        "macdeskctl"
     );
     let tools = call(2, "tools/list", json!({}));
     assert_eq!(tools["tools"].as_array().unwrap().len(), 20);
@@ -49,7 +49,7 @@ fn discovery_is_offline_and_bad_calls_leave_session_usable() {
 
 #[test]
 fn raw_password_arguments_are_rejected() {
-    let output = Command::new(env!("CARGO_BIN_EXE_bookscreen"))
+    let output = Command::new(env!("CARGO_BIN_EXE_macdeskctl"))
         .args([
             "connect",
             "mini.local",
@@ -61,4 +61,32 @@ fn raw_password_arguments_are_rejected() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+}
+
+#[test]
+fn profile_upgrade_prefers_new_file_and_never_merges() {
+    let root = std::env::temp_dir().join(format!("macdeskctl-profiles-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let hosts = || {
+        Command::new(env!("CARGO_BIN_EXE_macdeskctl"))
+            .env("HOME", &root)
+            .arg("hosts")
+            .output()
+            .unwrap()
+    };
+    let write = |name: &str, data: &str| {
+        let dir = root.join(".config").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hosts.json"), data).unwrap();
+    };
+    write(
+        "bookscreen",
+        r#"{"old":{"address":"localhost","credential":"keychain:test"}}"#,
+    );
+    assert_eq!(hosts().stdout, b"[\"old\"]\n");
+    write("macdeskctl", "{}");
+    assert_eq!(hosts().stdout, b"[]\n");
+    write("macdeskctl", "invalid");
+    assert!(!hosts().status.success());
+    std::fs::remove_dir_all(root).unwrap();
 }

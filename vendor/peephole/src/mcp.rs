@@ -247,7 +247,7 @@ impl Peephole {
 }
 
 impl Peephole {
-    /// Public schemas for Bookscreen's transport-neutral adapters.
+    /// Public schemas for Macdeskctl's transport-neutral adapters.
     pub fn tools() -> Vec<rmcp::model::Tool> {
         Self::tool_router().list_all()
     }

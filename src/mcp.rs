@@ -27,7 +27,7 @@ async fn call(mut params: Value) -> Result<Value> {
         .to_owned();
     let mut args = params["arguments"].take();
     if name == "hosts" {
-        let configured: Vec<_> = bookscreen::config::profiles()?.into_keys().collect();
+        let configured: Vec<_> = macdeskctl::config::profiles()?.into_keys().collect();
         let info = json!({"profiles":configured,"sessions":crate::broker::sessions()?});
         return Ok(json!({"content":[{"type":"text","text":info.to_string()}]}));
     }
@@ -86,13 +86,13 @@ pub async fn serve() -> Result<()> {
                 json!({
                     "protocolVersion":protocol,
                     "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"bookscreen","version":env!("CARGO_PKG_VERSION")},
+                    "serverInfo":{"name":"macdeskctl","version":env!("CARGO_PKG_VERSION")},
                     "instructions":"Control a Mac via Screen Sharing. Use hosts to list profiles. Start with a screenshot. Default screenshot pixels are click coordinates. Check focus before typing. Recheck after any error."
                 })
             }
             "ping" => json!({}),
             "tools/list" => {
-                let mut tools = bookscreen::tools();
+                let mut tools = macdeskctl::tools();
                 tools.push(json!({"name":"hosts","description":"List configured Mac names and warm sessions without connecting.","inputSchema":{"type":"object","properties":{}}}));
                 json!({"tools":tools})
             }

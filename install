@@ -2,23 +2,27 @@
 # Install a native release for the current user. Keep any prior launcher for rollback.
 set -eu
 cd "$(dirname "$0")"
-binary=${1:-target/release/bookscreen}
-"$binary" --version | grep '^bookscreen '
-dest="$HOME/.local/share/bookscreen"
-link="$HOME/.local/bin/bookscreen"
-skill="$HOME/.agents/skills/bookscreen"
+binary=${1:-target/release/macdeskctl}
+"$binary" --version | grep '^macdeskctl '
+dest="$HOME/.local/share/macdeskctl"
+link="$HOME/.local/bin/macdeskctl"
+skill="$HOME/.agents/skills/macdeskctl"
 mkdir -p "$dest" "$HOME/.local/bin" "$skill"
-if [ -e "$link" ] && [ "$(readlink "$link" || true)" != "$dest/v1" ]; then
-    if [ ! -L "$link" ] || [ "$(readlink "$link")" != "$dest/bookscreen" ]; then
-        echo "Existing unmanaged bookscreen executable at $link" >&2
+if [ -e "$link" ] || [ -L "$link" ]; then
+    if [ "$(readlink "$link" || true)" != "$dest/v1" ]; then
+        echo "Existing unmanaged macdeskctl executable at $link" >&2
         exit 1
     fi
-    ln -sf "$dest/bookscreen" "$HOME/.local/bin/bookscreen-legacy"
 fi
 if [ "$binary" != "$dest/v1" ]; then
     install -m 755 "$binary" "$dest/v1.tmp"
     mv "$dest/v1.tmp" "$dest/v1"
 fi
 ln -sf "$dest/v1" "$link"
+install -m 644 vendor/peephole/LICENSE "$dest/PEEPHOLE-LICENSE"
+old="$HOME/.local/bin/bookscreen"
+if [ "$(readlink "$old" || true)" = "$HOME/.local/share/bookscreen/v1" ]; then
+    ln -sf "$dest/v1" "$old"
+fi
 install -m 644 SKILL.md "$skill/SKILL.md"
 "$link" --version

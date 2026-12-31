@@ -9,7 +9,7 @@ import sys
 import time
 
 ids = count(1)
-binary = os.environ.get("BOOKSCREEN_BIN", "bookscreen")
+binary = os.environ.get("MACDESKCTL_BIN", "macdeskctl")
 
 
 def cli(*args):

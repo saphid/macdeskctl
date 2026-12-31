@@ -19,11 +19,18 @@ pub fn home() -> Result<PathBuf> {
     Ok(std::env::var_os("HOME").context("HOME not set")?.into())
 }
 pub fn profiles() -> Result<BTreeMap<String, Profile>> {
-    let path = home()?.join(".config/bookscreen/hosts.json");
-    if !path.exists() {
-        return Ok(BTreeMap::new());
+    let root = home()?.join(".config");
+    for name in ["macdeskctl", "bookscreen"] {
+        let path = root.join(name).join("hosts.json");
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+        };
+        return serde_json::from_slice(&data)
+            .with_context(|| format!("Invalid {}", path.display()));
     }
-    serde_json::from_slice(&std::fs::read(path)?).context("Invalid ~/.config/bookscreen/hosts.json")
+    Ok(BTreeMap::new())
 }
 pub fn credentials(user: String, pass: String) -> Result<Credentials> {
     for v in [&user, &pass] {

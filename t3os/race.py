@@ -14,7 +14,7 @@ workspace = tempfile.TemporaryDirectory()
 os.chdir(workspace.name)
 signal.alarm(15)
 os.environ["T3OS_DISPLAY"] = os.environ["DISPLAY"]
-if os.environ.get("BOOKSCREEN_TEST_DISPLAY") != os.environ["DISPLAY"] or int(os.environ["DISPLAY"][1:]) < 451:
+if os.environ.get("MACDESKCTL_TEST_DISPLAY") != os.environ["DISPLAY"] or int(os.environ["DISPLAY"][1:]) < 451:
     sys.exit("Run under a fresh xvfb-run as described in README.md")
 wm = sp.Popen(["openbox"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 time.sleep(0.4)

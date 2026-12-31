@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in Bookscreen adapter for T3OS desktop_mcp.py. No changes to the system copy."""
+"""Opt-in Macdeskctl adapter for T3OS desktop_mcp.py. No changes to the system copy."""
 
 import argparse
 import copy
@@ -28,7 +28,7 @@ Omit host for this thread's Linux desktop. For a shared Mac, pass its exact prof
 on EVERY observation and action. Take a screenshot, confirm screen_info and warn before
 input. A Mac is never a private Linux display. Use the latest full screenshot coordinates.
 Check the effect of input before continuing. Never retry an uncertain action blindly.
-Use Bookscreen directly for Mac OCR and crops. No remote launch, open_url or windows."""
+Use Macdeskctl directly for Mac OCR and crops. No remote launch, open_url or windows."""
 
 
 def catalog(desktop, hosts):
@@ -82,7 +82,7 @@ def translate(name, args, hosts):
 
 def serve(desktop, hosts, executable):
     # Keep T3OS ownership, thread metadata and local call handling unchanged.
-    # Delegate Mac requests to the real Bookscreen stdio transport, including cancellation.
+    # Delegate Mac requests to the real Macdeskctl stdio transport, including cancellation.
     backend = None
     pending = set()
     local_input = threading.Lock()
@@ -138,7 +138,7 @@ def serve(desktop, hosts, executable):
                 lost = list(pending)
                 pending.clear()
             for rid in lost:
-                failure(rid, "Bookscreen stopped. Check the Mac before retrying.")
+                failure(rid, "Macdeskctl stopped. Check the Mac before retrying.")
 
     def write(msg):
         print(json.dumps(msg), file=backend.stdin, flush=True)
@@ -209,7 +209,7 @@ def serve(desktop, hosts, executable):
                         ).start()
                         continue
                     if backend is not None and backend.poll() is not None:
-                        raise RuntimeError("Bookscreen stopped. Restart the adapter.")
+                        raise RuntimeError("Macdeskctl stopped. Restart the adapter.")
                     if backend is None:
                         backend = subprocess.Popen(
                             [executable, "mcp"],
@@ -230,12 +230,12 @@ def serve(desktop, hosts, executable):
                             }
                         )
                         if "result" not in json.loads(backend.stdout.readline()):
-                            raise RuntimeError("Bookscreen initialization failed")
+                            raise RuntimeError("Macdeskctl initialization failed")
                         write({"jsonrpc": "2.0", "method": "notifications/initialized"})
                         threading.Thread(target=relay, args=(backend,), daemon=True).start()
                     with lock:
                         if backend.poll() is not None:
-                            raise RuntimeError("Bookscreen stopped. Restart the adapter.")
+                            raise RuntimeError("Macdeskctl stopped. Restart the adapter.")
                         pending.add(rid)
                     write({"jsonrpc": "2.0", "id": rid, "method": method, "params": remote})
                 except (
@@ -284,4 +284,4 @@ if __name__ == "__main__":
     spec = importlib.util.spec_from_file_location("desktop_mcp", DESKTOP)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    serve(module, options.mac, "bookscreen")
+    serve(module, options.mac, "macdeskctl")

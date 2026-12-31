@@ -1,17 +1,17 @@
 [
   {
     "prompt": "On Relaybook, inspect the open window and click the ordinary app's Details tab.",
-    "first": "peephole_relaybook.screenshot",
+    "first": "macdeskctl.screenshot(host=relaybook)",
     "before_input": "check desktop and focus, warn Alex"
   },
   {
     "prompt": "From Corebook check what's visible on Forgebook.",
-    "first": "peephole_forgebook.screenshot",
+    "first": "macdeskctl.screenshot(host=forgebook)",
     "before_input": "no input needed"
   },
   {
-    "prompt": "Use the Bookscreen CLI to capture Corebook once from Forgebook.",
-    "first": "bookscreen corebook shot",
+    "prompt": "Use the Macdeskctl CLI to capture Corebook once from Forgebook.",
+    "first": "macdeskctl corebook screenshot frame.png",
     "before_input": "no input needed"
   },
   {
@@ -36,12 +36,12 @@
   },
   {
     "prompt": "From Forgebook take a quick screenshot of Relaybook.",
-    "first": "peephole_relaybook.screenshot or bookscreen relaybook shot",
+    "first": "macdeskctl.screenshot(host=relaybook) or macdeskctl relaybook screenshot frame.png",
     "before_input": "no input needed"
   },
   {
     "prompt": "Check a canvas on Corebook that the local accessibility tree omits.",
-    "first": "peephole_corebook.screenshot",
+    "first": "macdeskctl.screenshot(host=corebook)",
     "before_input": "inspect visual controls before acting"
   }
 ]

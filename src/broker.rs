@@ -1,7 +1,7 @@
 // A per-user, per-target Unix socket keeps one connection warm across CLI and MCP calls.
 // No network listener. An idle worker exits on its own.
 use anyhow::{Context, Result, bail, ensure};
-use bookscreen::{Mac, config};
+use macdeskctl::{Mac, config};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -30,7 +30,7 @@ fn socket(name: &str) -> Result<PathBuf> {
                 .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c)),
         "Invalid target"
     );
-    let dir = config::home()?.join(".cache/bookscreen/run");
+    let dir = config::home()?.join(".cache/macdeskctl/run");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -112,7 +112,7 @@ pub async fn request(
             if login.is_none() {
                 ensure!(
                     config::profiles()?.contains_key(host),
-                    "Unknown Mac. Configure ~/.config/bookscreen/hosts.json or use connect HOST --user USER --password-stdin"
+                    "Unknown Mac. Configure ~/.config/macdeskctl/hosts.json or use connect HOST --user USER --password-stdin"
                 );
             }
             let mut child = Command::new(std::env::current_exe()?)

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 #[command(
     version,
     about = "Control a Mac via Screen Sharing. Use a trusted network: desktop traffic is not encrypted by this client.",
-    after_help = "Examples:\n  bookscreen connect local\n  bookscreen studio screenshot out.png\n  bookscreen studio click 300 220\n  bookscreen studio find Save\n  bookscreen hosts\n  bookscreen mcp\n  bookscreen sessions\n\nUse target 'local' for a configured loopback profile. Set BOOKSCREEN_HOST to omit HOST."
+    after_help = "Examples:\n  macdeskctl connect local\n  macdeskctl studio screenshot out.png\n  macdeskctl studio click 300 220\n  macdeskctl studio find Save\n  macdeskctl hosts\n  macdeskctl mcp\n  macdeskctl sessions\n\nUse target 'local' for a configured loopback profile. Set MACDESKCTL_HOST to omit HOST."
 )]
 struct Cli {
     /// Return the MCP-compatible content envelope. PNG stdout and stream remain binary.
@@ -138,7 +138,7 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bookscreen: {e:#}");
+            eprintln!("macdeskctl: {e:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -146,6 +146,8 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<()> {
     let mut argv: Vec<_> = std::env::args().collect();
     let first = argv.get(1).map(String::as_str).unwrap_or("");
+    let default_host =
+        std::env::var_os("MACDESKCTL_HOST").or_else(|| std::env::var_os("BOOKSCREEN_HOST"));
     match first {
         "__worker" => return broker::worker(argv.get(2).context("Missing host")?).await,
         "mcp" => return mcp::serve().await,
@@ -156,16 +158,18 @@ async fn run() -> Result<()> {
         "hosts" => {
             println!(
                 "{}",
-                json!(bookscreen::config::profiles()?.keys().collect::<Vec<_>>())
+                json!(macdeskctl::config::profiles()?.keys().collect::<Vec<_>>())
             );
             return Ok(());
         }
         "connect" | "disconnect" if argv.len() > 2 => argv.swap(1, 2),
-        "connect" | "disconnect" if std::env::var_os("BOOKSCREEN_HOST").is_none() => {
-            anyhow::bail!("Specify the target Mac, e.g. bookscreen connect local")
+        "connect" | "disconnect" if default_host.is_none() => {
+            anyhow::bail!("Specify the target Mac, e.g. macdeskctl connect local")
         }
-        _ if !first.starts_with('-') && std::env::var_os("BOOKSCREEN_HOST").is_some() => {
-            argv.insert(1, std::env::var("BOOKSCREEN_HOST")?)
+        _ if !first.starts_with('-')
+            && let Some(host) = default_host =>
+        {
+            argv.insert(1, host.into_string().ok().context("Invalid default host")?)
         }
         _ => {}
     }
@@ -205,7 +209,7 @@ async fn run() -> Result<()> {
             for _ in 0..frames.unwrap_or(u64::MAX) {
                 tick.tick().await;
                 let reply = broker::request(&host, "screenshot", json!({}), None).await?;
-                std::io::stdout().write_all(&bookscreen::image(&reply)?)?;
+                std::io::stdout().write_all(&macdeskctl::image(&reply)?)?;
                 std::io::stdout().flush()?;
             }
             return Ok(());
@@ -250,7 +254,7 @@ async fn run() -> Result<()> {
     };
     let reply = broker::request(&host, name, args, login).await?;
     if let Some(path) = output {
-        let bytes = bookscreen::image(&reply)?;
+        let bytes = macdeskctl::image(&reply)?;
         if path.as_os_str() == "-" {
             std::io::stdout().write_all(&bytes)?;
             return Ok(());

@@ -15,7 +15,7 @@ signal.alarm(110)
 target = sys.argv[1] if len(sys.argv) > 1 else None
 desktop = Path(__file__).with_name("desktop.py").resolve()
 display = os.environ["DISPLAY"]
-assert display == os.environ["BOOKSCREEN_TEST_DISPLAY"] and display != ":99"
+assert display == os.environ["MACDESKCTL_TEST_DISPLAY"] and display != ":99"
 sequence = itertools.count(1)
 
 
@@ -66,10 +66,10 @@ with tempfile.TemporaryDirectory() as work:
         assert display in call("screen_info")[0]["text"]
         call(
             "launch",
-            command="xterm -title BookscreenFixture -geometry 70x15+60+60 -e sh -c 'read value; echo \"$value\" > answer'",
+            command="xterm -title MacdeskctlFixture -geometry 70x15+60+60 -e sh -c 'read value; echo \"$value\" > answer'",
         )
         for _ in range(50):
-            if "BookscreenFixture" in call("windows")[0]["text"]:
+            if "MacdeskctlFixture" in call("windows")[0]["text"]:
                 break
             time.sleep(0.1)
         else:
