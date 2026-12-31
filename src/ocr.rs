@@ -54,6 +54,8 @@ impl Readings {
             room = left.unwrap_or(room);
             left.is_some()
         });
+        // A byte budget alone permits millions of tiny entries and long scans.
+        kept.truncate(31);
         kept.push_front(reading.clone());
         reading
     }
@@ -274,4 +276,19 @@ fn kept_pixels_are_bounded_and_the_least_recent_go_first() {
         known(&crop),
         "a crop outlives an older frame that no longer fits"
     );
+}
+
+#[test]
+fn tiny_crops_cannot_grow_the_cache_without_bound() {
+    let readings = Readings::default();
+    let screen = Rect::new(0, 0, 5120, 2880);
+    for value in 0..100 {
+        let mut pixel = Framebuffer::new(1, 1);
+        pixel.fill(&pixel.bounds(), [value; 3]).unwrap();
+        readings.keep(vec![], pixel, true, &screen);
+    }
+    let kept = readings.0.lock().unwrap();
+    assert_eq!(kept.len(), 32);
+    assert_eq!(kept.front().unwrap().pixels.pixels(), &[99; 3]);
+    assert_eq!(kept.back().unwrap().pixels.pixels(), &[68; 3]);
 }

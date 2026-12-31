@@ -13,7 +13,7 @@ def desktop():
     im=Image.fromarray(g); d=ImageDraw.Draw(im); k=max(1,W/3456)
     f=lambda s:ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf",int(s*k))
     words="project window render session network budget review status update connect screen system measure results value folder archive network change report summary details export library".split()
-    d.rectangle([0,0,W,int(48*k)],fill=(235,235,240)); 
+    d.rectangle([0,0,W,int(48*k)],fill=(235,235,240));
     for i,t in enumerate(["Finder","File","Edit","View","Go","Window","Help"]): d.text((int((60+150*i)*k),int(8*k)),t,fill=(10,10,10),font=f(27))
     def win(x,y,w,h,title,size,dark):
         x,y,w,h=[int(v*k) for v in (x,y,w,h)]; bg=(30,30,34) if dark else (252,252,252); fg=(220,220,220) if dark else (30,30,30)

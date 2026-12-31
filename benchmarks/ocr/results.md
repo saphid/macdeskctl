@@ -84,3 +84,7 @@ text, screen changed  before 5495 ms, after 6116 ms (one run each)
 ```
 
 Limiter before: the recognition engine. After: comparing the pixels. A read after input is bound by the full-screen refresh, which this change keeps. A changed screen costs the same as before.
+
+## Independent repeat after adding the 32-entry limit
+
+Three interleaved rounds, release builds, same 3456 × 2234 synthetic fixture, 300 Mbps and 5 ms delay, load 25.6. All six cases had identical output round by round. Median times (ms) were 240.6 → 3.9 for unchanged find, 256.2 → 2.1 for unchanged miss, 300.9 → 3.6 for unchanged text, 11.0 → 0.5 for the unchanged region, 1525.0 → 1346.6 after input, and 284.1 → 322.5 for changed pixels. This repeat supports the unchanged-screen improvement. Changed pixels were slower in this small sample, and post-input refresh still dominates. No real session hit rate has been established.
