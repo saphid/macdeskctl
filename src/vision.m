@@ -1,9 +1,17 @@
 #import <Vision/Vision.h>
 // Return owned JSON. Pixel coordinates use a top-left origin.
-char *bs_vision(const void *bytes, size_t len, double w, double h) {
+char *bs_vision(const void *bytes, size_t len, uint32_t w, uint32_t h) {
     @autoreleasepool {
-        NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:data options:@{}];
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef image = CGImageCreate(w,h,8,24,3*w,space,(CGBitmapInfo)kCGImageAlphaNone,
+                                         provider,NULL,false,kCGRenderingIntentDefault);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        if (!image) return NULL;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        CGImageRelease(image);
         VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
         request.recognitionLevel = VNRequestTextRecognitionLevelFast;
         request.usesLanguageCorrection = NO;

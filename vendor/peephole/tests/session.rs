@@ -136,3 +136,32 @@ async fn lets_go_of_the_server_after_a_longer_idle_and_reconnects_for_the_next_t
     assert_eq!(server.connections(), 2);
     assert_eq!(pixel(&session, MARK), MARK_RGB);
 }
+
+#[tokio::test]
+async fn first_frame_slower_than_pause_is_still_active_work() {
+    use support::mock::{self, Message, Screen};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = session(listener.local_addr().unwrap(), false, Idle {
+        pause: Duration::from_millis(20),
+        disconnect: Duration::from_secs(5),
+    });
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        mock::accept(&mut stream, b"RFB 003.008\n", WIDTH, HEIGHT).await.unwrap();
+        let screen = Screen { width: WIDTH, height: HEIGHT, rgb: vec![120; usize::from(WIDTH) * usize::from(HEIGHT) * 3] };
+        while let Ok(kind) = stream.read_u8().await {
+            if let Message::Update { area, .. } = mock::read_message(&mut stream, kind).await.unwrap() {
+                sleep(Duration::from_millis(100)).await;
+                stream.write_all(&screen.update(area)).await.unwrap();
+                // Do not send a second full frame. The first one should suffice.
+                sleep(Duration::from_secs(2)).await;
+                break;
+            }
+        }
+    });
+    client.ready(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(pixel(&client, MARK), [120; 3]);
+    peer.abort();
+}

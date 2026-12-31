@@ -115,3 +115,34 @@ fn immediately_reopen_after_worker_error() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cold_text_wait_budget_includes_provider_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let root = std::path::Path::new("/tmp").join(format!("mdwait-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join(".config/macdeskctl");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hosts.json"),
+        r#"{"slow":{"address":"localhost","credential":"op://test/fake"}}"#,
+    )
+    .unwrap();
+    let helper = root.join(".local/bin/op-agent");
+    std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    std::fs::write(&helper, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let now = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_macdeskctl"))
+        .env("HOME", &root)
+        .env_remove("MACDESKCTL_HOST")
+        .env_remove("BOOKSCREEN_HOST")
+        .args(["slow", "wait-text", "absent", "--timeout-ms", "150"])
+        .output()
+        .unwrap();
+    assert!(now.elapsed() < Duration::from_secs(3));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("Text condition timed out"), "{message}");
+    std::fs::remove_dir_all(root).unwrap();
+}

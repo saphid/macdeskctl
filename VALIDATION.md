@@ -13,3 +13,13 @@
 ## Regression checks
 
 Six product tests, 94 transport tests and 14 previous integration tests passed on Forgebook. Clippy passed with warnings denied on the product. The CLI help, offline MCP discovery, quality checks and live verification commands are described in [the README](README.md).
+
+## Luna follow-up — 31 December 2026
+
+The independent review covered commit 9950ad2. It identified early worker exits and unbounded text waits. A separate inspection found that a connection waiting longer than its idle threshold could request a second full frame immediately after receiving the first. Regression tests cover a delayed socket, an early exit, a slow credential helper, a stalled recognition process and a delayed first frame.
+
+Two pairs of Forgebook loopback runs compared the installed CLI against a release build with the new Vision path. Each session ran seven full-screen searches for a missing label. Excluding the first search of each session left 12 samples per build. The combined median was 152.5 ms before and 121.45 ms after. Individual runs varied and the desktop was live. These measurements do not imply an improvement in login latency. Both Vision paths returned identical text, centers and confidence on a synthetic two-label image.
+
+An intentionally oversized Unix socket path reproduced a pre-bind worker failure. Wall time dropped from 3.28 seconds to 28 ms on one Mac. The 1Password lookup happens after binding. An early-exit check cannot address slow authentication.
+
+Linux still uses PNG input for Tesseract. Binary PPM produced identical test labels but did not improve the measured live search time. Text wait timeouts cancel the OCR process instead of waiting for it to finish.

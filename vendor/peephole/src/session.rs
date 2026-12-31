@@ -321,7 +321,9 @@ impl Session {
     /// When the session has failed for good, or has no current frame after `wait`.
     pub async fn ready(&self, wait: Duration) -> Res<Desktop> {
         let deadline = Instant::now() + wait;
-        self.activity.send_modify(|a| a.used = Some(Instant::now()));
+        // A slow first frame is still active work. Otherwise the writer can
+        // pause immediately on arrival and consume the deadline on a second frame.
+        let _busy = self.busy();
         let mut state = self.state.clone();
         let desktop = match timeout_at(deadline, state.wait_for(|s| matches!(s, State::Connected(_) | State::Failed(_)))).await {
             Ok(Ok(state)) => match &*state {

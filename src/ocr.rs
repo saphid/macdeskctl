@@ -10,17 +10,19 @@ pub struct Hit {
 }
 
 #[cfg(target_os = "macos")]
-pub fn recognize(png: &[u8]) -> Result<Vec<Hit>> {
+pub fn recognize(rgb: &[u8], width: u32, height: u32) -> Result<Vec<Hit>> {
     use std::ffi::{CStr, c_char};
     unsafe extern "C" {
-        fn bs_vision(p: *const u8, len: usize, w: f64, h: f64) -> *mut c_char;
+        fn bs_vision(p: *const u8, len: usize, w: u32, h: u32) -> *mut c_char;
         fn bs_free(s: *mut c_char);
     }
-    ensure!(png.len() >= 24, "Invalid PNG");
-    let dim = |i| u32::from_be_bytes(png[i..i + 4].try_into().unwrap()) as f64;
-    // SAFETY: the synchronous bridge borrows the PNG and returns an owned C string.
+    ensure!(
+        rgb.len() == width as usize * height as usize * 3,
+        "Invalid RGB frame"
+    );
+    // SAFETY: Vision copies the validated RGB buffer and returns an owned C string.
     unsafe {
-        let out = bs_vision(png.as_ptr(), png.len(), dim(16), dim(20));
+        let out = bs_vision(rgb.as_ptr(), rgb.len(), width, height);
         ensure!(!out.is_null(), "Apple Vision failed");
         let result = serde_json::from_slice(CStr::from_ptr(out).to_bytes());
         bs_free(out);
@@ -28,26 +30,61 @@ pub fn recognize(png: &[u8]) -> Result<Vec<Hit>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn recognize(png: &[u8]) -> Result<Vec<Hit>> {
+#[cfg(any(test, not(target_os = "macos")))]
+pub async fn tesseract(cmd: &mut tokio::process::Command, png: &[u8]) -> Result<Vec<Hit>> {
     use anyhow::Context;
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-    let mut child = Command::new("tesseract")
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut child = cmd
         .args(["stdin", "stdout", "--psm", "11", "tsv"])
         .env("OMP_THREAD_LIMIT", "2")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .context("Install tesseract-ocr to use text tools")?;
-    let write = child.stdin.take().unwrap().write_all(png);
-    let output = child.wait_with_output()?;
-    write?;
+    // Drain stdout concurrently with stdin. Cancellation drops the child.
+    let mut input = child.stdin.take().unwrap();
+    let write = async move {
+        input.write_all(png).await?;
+        Ok::<_, std::io::Error>(())
+    };
+    let (_, output) = tokio::try_join!(write, child.wait_with_output())?;
     ensure!(output.status.success(), "Tesseract failed");
-    parse_tsv(&String::from_utf8(output.stdout)?)
+    parse_tsv(std::str::from_utf8(&output.stdout)?)
+}
+
+pub async fn read(
+    fb: peephole::framebuffer::Framebuffer,
+) -> Result<(Vec<Hit>, peephole::framebuffer::Framebuffer)> {
+    use peephole::screenshot::DEFAULT_MAX_EDGE;
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(move || {
+            let (rgb, w, h) = peephole::screenshot::recognition_rgb(&fb, DEFAULT_MAX_EDGE)?;
+            Ok((recognize(&rgb, w, h)?, fb))
+        })
+        .await?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use peephole::screenshot::{ScreenSpace, render};
+        let (png, fb) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let space = ScreenSpace::new(fb.width(), fb.height(), DEFAULT_MAX_EDGE);
+            let shot = render(&fb, &space, None, DEFAULT_MAX_EDGE)?;
+            ensure!(!shot.black, "Blank frame. Check the display.");
+            Ok((shot.png, fb))
+        })
+        .await??;
+        let hits = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tesseract(&mut tokio::process::Command::new("tesseract"), &png),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Tesseract timed out"))??;
+        Ok((hits, fb))
+    }
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
@@ -103,4 +140,16 @@ fn words_become_one_target_per_line() {
             confidence: 0.88
         }]
     );
+}
+
+#[tokio::test]
+async fn stalled_ocr_is_terminated() {
+    use tokio::{
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sleep 10"]);
+    let budget = Duration::from_millis(100);
+    assert!(timeout(budget, tesseract(&mut cmd, &[0; 3])).await.is_err());
 }

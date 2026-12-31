@@ -105,6 +105,24 @@ pub async fn request(
     result
 }
 
+async fn wait_for_worker(
+    path: &std::path::Path,
+    mut exited: tokio::sync::oneshot::Receiver<()>,
+) -> Result<UnixStream> {
+    timeout(Duration::from_secs(3), async {
+        let mut delay = Duration::from_millis(2);
+        loop {
+            if let Ok(stream) = UnixStream::connect(path).await {
+                return Ok(stream);
+            }
+            tokio::select! {
+                _ = &mut exited => bail!("Local worker exited before binding. Check socket path and permissions"),
+                _ = sleep(delay) => delay = (delay * 2).min(Duration::from_millis(20)),
+            }
+        }
+    }).await.context("Timed out starting local worker")?
+}
+
 async fn request_once(
     host: &str,
     name: &str,
@@ -164,18 +182,12 @@ async fn request_once(
             }
             drop(pipe);
             // A short-lived CLI exits immediately. A persistent MCP parent must reap workers.
+            let (notify, exited) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
                 let _ = child.wait();
+                let _ = notify.send(());
             });
-            let mut connected = None;
-            for _ in 0..150 {
-                if let Ok(s) = UnixStream::connect(&path).await {
-                    connected = Some(s);
-                    break;
-                }
-                sleep(Duration::from_millis(20)).await;
-            }
-            connected.context("Could not start local session. Check socket path and permissions")?
+            wait_for_worker(&path, exited).await?
         }
     };
     let packet = json!({"host":host,"name":name,"args":args});
@@ -277,6 +289,13 @@ pub async fn worker(host: &str) -> Result<()> {
         ensure!(packet["host"] == host, "Target mismatch");
         let name = packet["name"].as_str().context("Missing action")?;
         let mut extra = [0; 1];
+        // Include cold authentication in the caller's text wait. Other operations
+        // retain their existing transport limits.
+        let budget = if matches!(name, "wait_text" | "wait_gone") {
+            macdeskctl::text_budget(&packet["args"])
+        } else {
+            Duration::from_secs(95)
+        };
         let action = async {
             if name == "disconnect" {
                 return Ok(json!({"content":[{"type":"text","text":"Disconnected"}]}));
@@ -295,7 +314,10 @@ pub async fn worker(host: &str) -> Result<()> {
         let result = tokio::select! {
           biased;
           _=conn.read(&mut extra)=>break,
-          r=timeout(Duration::from_secs(95),action)=>r.unwrap_or_else(|_|Err(anyhow::anyhow!("Operation timed out. Inspect before retrying"))),
+          r=timeout(budget,action)=>r.unwrap_or_else(|_|{
+              if matches!(name,"wait_text"|"wait_gone"){Err(anyhow::anyhow!("Text condition timed out"))}
+              else{Err(anyhow::anyhow!("Operation timed out. Inspect before retrying"))}
+          }),
         };
         let stop = name == "disconnect"
             || mac.is_none()
@@ -330,6 +352,29 @@ pub async fn worker(host: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn early_exit_and_delayed_bind() {
+        let dir = std::env::temp_dir().join(format!("md-sock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("socket");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(()).unwrap();
+        let error = timeout(Duration::from_millis(500), wait_for_worker(&path, rx))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("before binding"));
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let bind = async {
+            sleep(Duration::from_millis(40)).await;
+            UnixListener::bind(&path).unwrap()
+        };
+        let (stream, listener) = tokio::join!(wait_for_worker(&path, rx), bind);
+        drop(stream.unwrap());
+        drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn ports_and_ipv6() {
         assert_eq!(

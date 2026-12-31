@@ -99,3 +99,5 @@ The client reuses our fork of [Aaron Roney's Peephole](https://github.com/twitch
 ## T3OS
 
 The [desktop extension](t3os/README.md) adds local visual tools on T3OS. Its deployed Linux-only mode keeps private Linux input and shared Mac control on separate MCP servers. Use `desktop` for a T3OS thread's screen, and `macdeskctl` with an explicit target for a Mac.
+
+Text waits include cold login, frame readiness and recognition in their time budget. For a slow Mac, connect first or set a longer timeout (up to 60 seconds). A timed-out wait sends no input. A running Apple Vision request may finish in the background. On Linux, recognition stops when the request is cancelled or reaches the Tesseract limit of 15 seconds. During one wait, identical frames are skipped after a failed match. Subsequent commands start with a fresh observation.

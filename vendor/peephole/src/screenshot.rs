@@ -130,6 +130,31 @@ impl Shot {
 ///
 /// When there is no frame yet, or the region reaches outside screen space.
 pub fn render(fb: &Framebuffer, space: &ScreenSpace, region: Option<Region>, max_edge: u32) -> Res<Shot> {
+    let (pixels, region) = scaled(fb, space, region, max_edge)?;
+    let (width, height) = (pixels.width(), pixels.height());
+    Ok(Shot {
+        png: encode_png(pixels.buffer(), width, height)?,
+        width,
+        height,
+        region,
+        black: pixels.buffer().iter().all(|&channel| channel <= BLACK_LEVEL),
+    })
+}
+
+/// Scale a full frame for local recognition, without encoding a PNG.
+///
+/// # Errors
+///
+/// The framebuffer must contain a nonblank screen.
+pub fn recognition_rgb(fb: &Framebuffer, max_edge: u32) -> Res<(Vec<u8>, u32, u32)> {
+    let space = ScreenSpace::new(fb.width(), fb.height(), max_edge);
+    let (pixels, _) = scaled(fb, &space, None, max_edge)?;
+    ensure!(pixels.buffer().iter().any(|&v| v > BLACK_LEVEL), "Blank frame. Check the display.");
+    let (width, height) = (pixels.width(), pixels.height());
+    Ok((pixels.into_vec(), width, height))
+}
+
+fn scaled(fb: &Framebuffer, space: &ScreenSpace, region: Option<Region>, max_edge: u32) -> Res<(Image<'static>, Region)> {
     ensure!(fb.width() > 0 && fb.height() > 0, "no frame has arrived yet");
     let region = region.unwrap_or(Region {
         x: 0,
@@ -154,14 +179,7 @@ pub fn render(fb: &Framebuffer, space: &ScreenSpace, region: Option<Region>, max
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)).crop(left, top, crop_w, crop_h);
     Resizer::new().resize(&src, &mut dst, &options).context("scaling the screenshot")?;
 
-    let pixels = dst.buffer();
-    Ok(Shot {
-        png: encode_png(pixels, width, height)?,
-        width,
-        height,
-        region,
-        black: pixels.iter().all(|&channel| channel <= BLACK_LEVEL),
-    })
+    Ok((dst, region))
 }
 
 fn encode_png(rgb: &[u8], width: u32, height: u32) -> Res<Vec<u8>> {

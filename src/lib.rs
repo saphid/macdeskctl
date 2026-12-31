@@ -7,12 +7,12 @@ pub use peephole::credentials::Credentials;
 use peephole::{
     framebuffer::Framebuffer,
     mcp::Peephole,
-    screenshot::{DEFAULT_MAX_EDGE, Region, ScreenSpace, render},
+    screenshot::{DEFAULT_MAX_EDGE, Region, ScreenSpace},
     session::{Idle, Session, SessionConfig},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, timeout};
 
 pub struct Mac {
     client: Peephole,
@@ -71,6 +71,10 @@ fn checked_target<'a>(
     Ok(hit)
 }
 
+pub fn text_budget(args: &Value) -> Duration {
+    Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000).min(60000))
+}
+
 impl Mac {
     pub async fn connect(address: String, port: u16, credentials: Credentials) -> Result<Self> {
         ensure!(
@@ -108,8 +112,16 @@ impl Mac {
         } else {
             required(args, "text")?.trim().to_lowercase()
         };
-        let deadline = Instant::now()
-            + Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000).min(60000));
+        if matches!(action, "wait_text" | "wait_gone") {
+            let budget = text_budget(args);
+            return timeout(budget, self.recognize(action, &query))
+                .await
+                .context("Text condition timed out")?;
+        }
+        self.recognize(action, &query).await
+    }
+
+    async fn recognize(&self, action: &str, query: &str) -> Result<Value> {
         loop {
             self.session.ready(Duration::from_secs(15)).await?;
             let bounds = self.session.framebuffer().bounds();
@@ -118,20 +130,14 @@ impl Mac {
                 "Stale frame"
             );
             let fb = self.session.framebuffer().clone();
-            let space = ScreenSpace::new(fb.width(), fb.height(), DEFAULT_MAX_EDGE);
-            let (hits, original) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let shot = render(&fb, &space, None, DEFAULT_MAX_EDGE)?;
-                ensure!(!shot.black, "Blank frame. Check the display.");
-                Ok((ocr::recognize(&shot.png)?, fb))
-            })
-            .await??;
+            let (hits, original) = ocr::read(fb).await?;
             let matches: Vec<_> = hits
                 .into_iter()
                 .filter(|h| {
                     if action == "click_text" {
                         h.text.trim().to_lowercase() == query
                     } else {
-                        h.text.to_lowercase().contains(&query)
+                        h.text.to_lowercase().contains(query)
                     }
                 })
                 .collect();
@@ -153,8 +159,12 @@ impl Mac {
                 "wait_gone" if !matches.is_empty() => {}
                 _ => return Ok(answer(serde_json::to_string(&matches)?)),
             }
-            ensure!(Instant::now() < deadline, "Text condition timed out");
-            sleep(Duration::from_millis(250)).await;
+            // Only a failed text wait reaches this point. Avoid running OCR on
+            // unchanged pixels, including updates with no visible differences.
+            while *self.session.framebuffer() == original {
+                sleep(Duration::from_millis(150)).await;
+                self.session.ready(Duration::from_secs(15)).await?;
+            }
         }
     }
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
