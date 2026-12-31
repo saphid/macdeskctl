@@ -101,7 +101,9 @@ pub enum State {
     /// Not connected, because no tool has needed the server lately.
     Idle,
     Connecting,
-    /// Connected, with at least one full frame in the framebuffer.
+    /// Authenticated, with a known desktop size. No complete image yet.
+    Initialized(Desktop),
+    /// Received a complete pixel-bearing update for the initial full request.
     Connected(Desktop),
     Retrying {
         error: String,
@@ -116,7 +118,7 @@ impl fmt::Display for State {
         match self {
             Self::Idle => f.write_str("idle (connects at the next tool call)"),
             Self::Connecting => f.write_str("connecting"),
-            Self::Connected(desktop) => write!(f, "connected to {:?} (RFB {}, {})", desktop.name, desktop.version, security::name(desktop.security)),
+            Self::Initialized(desktop) | Self::Connected(desktop) => write!(f, "connected to {:?} (RFB {}, {})", desktop.name, desktop.version, security::name(desktop.security)),
             Self::Retrying { error, retry_in } => write!(f, "disconnected ({error}); retrying in {}s", retry_in.as_secs_f32().ceil()),
             Self::Failed(error) => write!(f, "stopped: {error}"),
         }
@@ -338,6 +340,22 @@ impl Session {
         tokio::task::spawn_blocking(move || f(&read(&framebuffer))).await.context("the screenshot task failed")
     }
 
+    /// Wait for authenticated desktop metadata without requesting fresh pixels.
+    /// Never use this as permission to read pixels or send input.
+    ///
+    /// # Errors
+    /// The session stopped or did not initialize in time.
+    pub async fn metadata(&self, wait: Duration) -> Res<Desktop> {
+        let _busy = self.busy();
+        let mut state = self.state.clone();
+        let current = timeout(wait, state.wait_for(|s| matches!(s, State::Initialized(_) | State::Connected(_) | State::Failed(_))))
+            .await.context("timed out waiting for desktop metadata")?.context("session stopped")?;
+        match &*current {
+            State::Initialized(desktop) | State::Connected(desktop) => Ok(desktop.clone()),
+            other => bail!("not connected: {other}"),
+        }
+    }
+
     /// Waits up to `wait` for a connection with a current frame, connecting an idle session.
     /// Every tool comes through here first, which is what keeps the session awake.
     ///
@@ -498,6 +516,7 @@ fn backoff(failures: u32) -> Duration {
 
 async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver<Outgoing>, mut first: Option<(TcpStream, Negotiated)>) {
     let mut failures = 0;
+    let mut ever_connected = false;
     loop {
         if shared.activity.borrow().idle_for(config.idle.disconnect) {
             // Connect only for a tool: a session nobody uses never touches the server.
@@ -520,7 +539,11 @@ async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver
         };
         let message = format!("{error:#}");
 
-        if error.is::<AuthError>() {
+        ever_connected |= connected;
+        let refused = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::InvalidInput)
+        });
+        if error.is::<AuthError>() || (!ever_connected && refused) {
             warn!(error = %message, "giving up");
             shared.state.send_replace(State::Failed(message));
             return;
@@ -636,6 +659,7 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
         apple: done.apple,
         security: done.security,
     };
+    shared.state.send_replace(State::Initialized(desktop.clone()));
     let (updated_tx, updated_rx) = mpsc::unbounded_channel();
     let mut rd = BufReader::with_capacity(READ_BUFFER, rd);
     tokio::select! {
@@ -669,8 +693,16 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
         let (applied, width, height) = {
             let mut fb = write(&shared.framebuffer);
             let applied = reader.apply(&mut fb)?;
+            if applied.resized {
+                *connected = false;
+                shared.state.send_replace(State::Initialized(desktop.clone()));
+            }
             (applied, fb.width(), fb.height())
         };
+        if !*connected && !applied.resized && applied.damage.is_empty() {
+            // A capability announcement may precede the requested pixels.
+            continue;
+        }
         shared.frames.send_modify(|frame| *frame += 1);
         {
             let mut refreshes = shared.refreshes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -679,11 +711,13 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
                 let _ = refresh.done.send(());
             }
         }
-        if !*connected {
+        // The first request is always non-incremental for the entire desktop.
+        // A complete RFB update may omit unoccupied gaps between monitors.
+        if !*connected && !applied.damage.is_empty() {
             *connected = true;
             shared.state.send_replace(State::Connected(desktop.clone()));
         }
-        updated.send(Updated { resized: applied.resized, width, height }).map_err(|_| anyhow!("the writer stopped"))?;
+        updated.send(Updated { resized: !*connected, width, height }).map_err(|_| anyhow!("the writer stopped"))?;
     }
 }
 

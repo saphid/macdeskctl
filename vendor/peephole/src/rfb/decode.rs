@@ -257,8 +257,12 @@ impl MessageReader {
                     applied.damage.push(rect);
                 }
                 Op::Resize { width, height } => {
+                    if (width, height) == (fb.width(), fb.height()) {
+                        continue;
+                    }
                     *fb = Framebuffer::new(width, height);
-                    applied.damage.push(fb.bounds());
+                    // Damage on the old surface cannot satisfy a refresh of the new one.
+                    applied.damage.clear();
                     applied.resized = true;
                 }
             }

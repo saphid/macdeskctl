@@ -114,13 +114,14 @@ impl Mac {
     }
 
     async fn from_session(session: Arc<Session>, remaining: Duration) -> Result<Self> {
-        session.ready(remaining).await?;
+        session.metadata(remaining).await?;
         Ok(Self {
             client: Peephole::new(session.clone(), DEFAULT_MAX_EDGE),
             session,
         })
     }
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
+        self.frame_ready().await?;
         let shot = self.client.screenshot_impl(Default::default()).await?;
         let msg = serde_json::to_value(shot)?;
         ensure!(
@@ -156,7 +157,7 @@ impl Mac {
 
     async fn recognize(&self, action: &str, query: &str, region: Option<Region>) -> Result<Value> {
         loop {
-            self.session.ready(Duration::from_secs(15)).await?;
+            self.session.ready(Duration::from_secs(40)).await?;
             let bounds = self.session.framebuffer().bounds();
             let space = ScreenSpace::new(bounds.width, bounds.height, DEFAULT_MAX_EDGE);
             let area = match region {
@@ -220,12 +221,21 @@ impl Mac {
             // unchanged pixels, including updates with no visible differences.
             while self.session.framebuffer().matches(&area, original.pixels()) {
                 sleep(Duration::from_millis(150)).await;
-                self.session.ready(Duration::from_secs(15)).await?;
+                self.session.ready(Duration::from_secs(40)).await?;
             }
         }
     }
+    async fn frame_ready(&self) -> Result<()> {
+        if !matches!(self.session.state(), peephole::session::State::Connected(_)) {
+            self.session.ready(Duration::from_secs(40)).await?;
+        }
+        Ok(())
+    }
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         let client = &self.client;
+        if !matches!(name, "connect" | "screen_info" | "wait_text" | "wait_gone") {
+            self.frame_ready().await?;
+        }
         if name == "scroll" && args["dx"].as_i64().unwrap_or_default() != 0 {
             bail!(
                 "Horizontal scroll disabled on Mac targets because some servers interpret it as a click"
@@ -233,7 +243,7 @@ impl Mac {
         }
         let result = match name {
             "connect" | "screen_info" => {
-                self.session.ready(Duration::from_secs(16)).await?;
+                self.session.metadata(Duration::from_secs(16)).await?;
                 client.screen_info_impl().await
             }
             "screenshot" => {

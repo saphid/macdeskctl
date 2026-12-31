@@ -49,3 +49,16 @@ This small sample supports a modest improvement. It does not establish a precise
 | lxso1 | 1146 ms / 6157 | 173 ms / 388 |
 
 A Forgebook 768-pixel preview was about 198 KB versus 663 KB for the default PNG. PNG bytes are not model token counts. In separate blind image-view trials on one synthetic table, Neon and Opus 5.6 both read the target row at 384 pixels but expressed uncertainty about digits. Both read it clearly at 768 pixels and from a narrow crop. Neon estimated the 768-pixel button center about nine pixels above its actual position. This is a practical starting point, not a universal model benchmark. Live stdio MCP tests on Mac and Linux verified the 20-tool catalog, a 768-pixel preview and crop OCR coordinates. No live desktop input was sent.
+
+### Follow-up after the Neon protocol review
+
+The final build exposes authenticated metadata as soon as the initial frame request is in flight. Status reports frame readiness explicitly. A resize announcement alone cannot mark the session ready, and a same-size announcement no longer clears a valid framebuffer. Input and capture retain a separate first-frame gate. A refused cold dial fails early. A regression fixture separates metadata and display delivery and simulates a gap between monitors. An intermediate implementation that required every pixel of a multi-monitor bounding box to be painted timed out on Corebook. It was rejected.
+
+Cold status and first preview now measure **different things**. These medians are from three fresh sessions per target from Forgebook. The earlier comparison in this file isolates the overlap change. The samples below compare the original build to both changes combined. They were taken at different times, so ordinary server variation is included. Preview is the elapsed time through reading a PNG capped at 768 pixels, including status, measured in two CLI invocations.
+
+| Target | Old status | Final status | Old preview | Final preview |
+| --- | ---: | ---: | ---: | ---: |
+| Forgebook | 3.797 s | 2.578 s | 3.834 s | 3.478 s |
+| Corebook | 4.581 s | 2.462 s | 4.627 s | 3.678 s |
+
+Final status / preview pairs in seconds were 2.684 / 3.728, 2.578 / 3.474 and 2.419 / 3.478 for Forgebook. For Corebook they were 2.570 / 3.716, 2.214 / 3.392 and 2.462 / 3.678. Relaybook returned status at 6.87 s and a PNG at 17.831 s once. The image contents were not inspected. This is not a reliable performance baseline for Relaybook.

@@ -314,6 +314,7 @@ pub async fn worker(host: &str) -> Result<()> {
         };
         let stop = name == "disconnect"
             || mac.is_none()
+            || result.is_err() && name == "screenshot"
             || result.is_err()
                 && matches!(
                     name,

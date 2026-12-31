@@ -40,8 +40,12 @@ def check(host):
     connected = time.monotonic()
     assert host in json.loads(cli("sessions"))
     info = rpc("tools/call", dict(name="screen_info", arguments=dict(host=host)), 3)
-    assert info["content"][0]["text"] == status.strip()
+    def metadata(text):
+        return [line for line in text.splitlines() if not line.startswith("frame: ")]
+    assert metadata(info["content"][0]["text"]) == metadata(status)
     shot = rpc("tools/call", dict(name="screenshot", arguments=dict(host=host)), 4)
+    ready=rpc("tools/call",dict(name="screen_info",arguments=dict(host=host)),6)
+    assert "frame: ready" in ready["content"][0]["text"]
     assert base64.b64decode(shot["content"][0]["data"]).startswith(b"\x89PNG")
     assert host in json.loads(cli("sessions"))
     print(socket.gethostname(),host, "CLI + MCP OK", round(connected-start, 2), "s to status", flush=True)

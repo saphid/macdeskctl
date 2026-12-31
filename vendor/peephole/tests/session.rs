@@ -191,3 +191,53 @@ async fn profile_lookup_and_negotiation_overlap_but_failed_lookup_sends_no_login
     assert_eq!(result.err().unwrap().to_string(), "provider unavailable");
     timeout(WAIT, peer).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn metadata_precedes_pixels_and_resize_only_is_not_a_frame() {
+    use support::mock::{self, Message, Screen};
+    use tokio::{io::{AsyncReadExt as _, AsyncWriteExt as _},net::TcpListener,sync::oneshot,time::timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = session(listener.local_addr().unwrap(), false, PAUSING);
+    let (paint, go) = oneshot::channel();
+    let (sent, announced) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        mock::accept(&mut stream, b"RFB 003.008\n", WIDTH, HEIGHT).await.unwrap();
+        loop {
+            let kind = stream.read_u8().await.unwrap();
+            if let Message::Update { .. } = mock::read_message(&mut stream, kind).await.unwrap() {
+                break;
+            }
+        }
+        let mut metadata = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        metadata.extend(WIDTH.to_be_bytes());
+        metadata.extend(HEIGHT.to_be_bytes());
+        metadata.extend((-308i32).to_be_bytes());
+        metadata.extend([0; 4]);
+        stream.write_all(&metadata).await.unwrap();
+        sent.send(()).unwrap();
+        go.await.unwrap();
+        let screen = Screen { width: WIDTH, height: HEIGHT, rgb: vec![147; usize::from(WIDTH) * usize::from(HEIGHT) * 3] };
+        // A virtual desktop can have empty areas outside its displays.
+        stream.write_all(&screen.update(MARK)).await.unwrap();
+        sleep(Duration::from_secs(3)).await;
+    });
+    client.metadata(WAIT).await.unwrap();
+    timeout(WAIT,announced).await.unwrap().unwrap();
+    assert!(timeout(Duration::from_millis(80),client.ready(WAIT)).await.is_err());
+    assert!(matches!(client.state(),State::Initialized(_)));
+    paint.send(()).unwrap();
+    client.ready(WAIT).await.unwrap();
+    assert_eq!(pixel(&client,MARK),[147;3]);
+    peer.abort();
+}
+
+#[tokio::test]
+async fn refused_cold_dial_does_not_consume_the_frame_timeout() {
+    use tokio::net::TcpListener;
+    let addr = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let client = session(addr, false, PAUSING);
+    let result = tokio::time::timeout(Duration::from_secs(2),client.metadata(WAIT)).await.unwrap();
+    assert!(result.is_err());
+    assert!(matches!(client.state(),State::Failed(_)));
+}

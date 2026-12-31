@@ -22,6 +22,8 @@ The client reads `~/.config/bookscreen/hosts.json` only when `~/.config/macdeskc
 
 Use a trusted network, VPN or externally secured endpoint. **Apple type 30 protects the login exchange only. Desktop traffic and keystrokes are not encrypted by this client.** There is no automatic legacy authentication fallback. Use only machines and accounts you are authorized to control.
 
+`connect`, `status` and MCP `screen_info` return after authentication and desktop initialization. `frame: loading` means the first pixel update is still in flight. `frame: ready` means a pixel-bearing update has arrived, not that the screen is unlocked or a particular application is visible. Observation and input wait for pixels. For end-to-end health checks always request and validate a screenshot too.
+
 For a one-off connection, pipe one password from a secret manager. The example assumes a trusted local helper that prints only the password.
 
 ```sh

@@ -314,14 +314,15 @@ impl Peephole {
 
     pub async fn screen_info_impl(&self) -> CallToolResult {
         // Connects an idle session. When that fails, the state below says why.
-        let _ = self.session.ready(READY_WAIT).await;
+        let _ = self.session.metadata(READY_WAIT).await;
         let state = self.session.state();
         let fb = self.session.framebuffer();
         let space = self.space(&fb);
         let mut lines = vec![format!("state: {state}")];
-        if let State::Connected(desktop) = &state {
+        if let State::Connected(desktop) | State::Initialized(desktop) = &state {
             lines.push(format!("desktop: {:?}", desktop.name));
             lines.push(format!("auth: {}", security::name(desktop.security)));
+            lines.push(if matches!(state, State::Connected(_)) { "frame: ready" } else { "frame: loading" }.into());
         }
         if fb.width() > 0 {
             lines.push(format!("framebuffer: {}x{}", fb.width(), fb.height()));
