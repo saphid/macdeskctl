@@ -52,16 +52,21 @@ def route(target):
             port = sock.getsockname()[1]
         forward = f"127.0.0.1:{port}:127.0.0.1:5900"
         with child(SSH + ["-M", "-N", "-S", control, "-L", forward, target]) as tunnel:
-            for _ in range(120):
+            start = time.monotonic()
+            deadline = start + 9.6
+            while True:
                 if tunnel.poll() is not None:
                     raise RuntimeError("SSH forwarding failed")
                 if os.path.exists(control):
                     sp.run(SSH + ["-S", control, "-O", "check", target],
                            check=True, timeout=3, stderr=sp.DEVNULL)
                     break
-                time.sleep(.08)
-            else:
-                raise TimeoutError("SSH tunnel not ready")
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("SSH tunnel not ready")
+                # Check promptly on fast routes, then back off for slow connections.
+                interval = .01 if now - start < .5 else .08
+                time.sleep(min(interval, deadline - now))
             yield port, tunnel
 
 
