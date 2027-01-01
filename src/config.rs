@@ -12,6 +12,7 @@ pub struct Profile {
     pub address: String,
     #[serde(default)]
     pub port: Option<u16>,
+    pub ssh: Option<String>,
     pub credential: String,
     pub user: Option<String>,
 }

@@ -20,9 +20,9 @@ The client reads `~/.config/bookscreen/hosts.json` only when `~/.config/macdeskc
 
 ### Connections
 
-Use a trusted network, VPN or externally secured endpoint. **Apple type 30 protects the login exchange only. Desktop traffic and keystrokes are not encrypted by this client.** There is no automatic legacy authentication fallback. Use only machines and accounts you are authorized to control.
+For direct profiles use a trusted network, VPN or externally secured endpoint. For built-in SSH see below. **Apple type 30 protects the login exchange only. Desktop traffic and keystrokes are not encrypted by this client.** There is no automatic legacy authentication fallback. Use only machines and accounts you are authorized to control.
 
-`connect`, `status` and MCP `screen_info` return after authentication and desktop initialization. `frame: loading` means the first pixel update is still in flight. `frame: ready` means a pixel-bearing update has arrived, not that the screen is unlocked or a particular application is visible. Observation and input wait for pixels. For end-to-end health checks always request and validate a screenshot too.
+`connect`, `status` and MCP `screen_info` return after authentication and desktop initialization. `frame: loading` means the first pixel update is still in flight. `frame: ready` means the initial display extent check has passed, not that the screen is unlocked or a particular application is visible. Observation and input wait for pixels. For end-to-end health checks always request and validate a screenshot too.
 
 For a one-off connection, pipe one password from a secret manager. The example assumes a trusted local helper that prints only the password.
 
@@ -125,3 +125,30 @@ The client reuses our fork of [Aaron Roney's Peephole](https://github.com/twitch
 The [desktop extension](t3os/README.md) adds local visual tools on T3OS. Its deployed Linux-only mode keeps private Linux input and shared Mac control on separate MCP servers. Use `desktop` for a T3OS thread's screen, and `macdeskctl` with an explicit target for a Mac.
 
 Text waits include cold login, frame readiness and recognition in their time budget. For a slow Mac, connect first or set a longer timeout (up to 60 seconds). A timed-out wait sends no input. A running Apple Vision request may finish in the background. On Linux, recognition stops when the request is cancelled or reaches the Tesseract limit of 15 seconds. During one wait, identical frames are skipped after a failed match. Subsequent commands start with a fresh observation.
+
+### SSH transport and first observations (0.3)
+
+A saved profile can use an existing OpenSSH alias. For example, keep the direct profile and add a separate route in the same hosts file.
+
+```json
+{
+  "studio-ssh": {
+    "ssh": "studio",
+    "address": "127.0.0.1",
+    "port": 5900,
+    "credential": "op://VAULT_ID/ITEM_ID"
+  }
+}
+```
+
+Use the SSH alias for the destination Mac itself. Configure the SSH username, keys, port and any jump host in OpenSSH. The host key must already be trusted and noninteractive login and TCP forwarding must work. Macdeskctl runs `/usr/bin/ssh -W` with strict host checking and no local listener. Only the remote loopback addresses `127.0.0.1` and `::1` are accepted. The reserved `local` profile cannot use SSH. If forwarding fails the request fails. The Screen Sharing login still comes from the controller's normal credential provider. An SSH profile encrypts traffic to the destination SSH server. Direct profiles retain their previous transport.
+
+For a known target, make the first call a crop. A preceding `connect` or `status` starts the full desktop transfer.
+
+```sh
+macdeskctl studio-ssh screenshot detail.png --region 0 0 120 68
+macdeskctl studio-ssh screenshot overview.png --max-edge 768
+macdeskctl disconnect studio-ssh
+```
+
+The CLI, MCP and Python client share the same worker. Cropped screenshots, text, find and visual waits request that area first on a cold saved profile. In Rust use `Mac::from_profile_region` to supply the initial region. The rest of the desktop loads in the background. Regions use default screenshot coordinates, even with a smaller preview. An explicit region must be fully painted. A rectangle crossing empty space between monitors can time out. For an overview the Apple client waits for updates spanning all four edges, since the bounding box may include gaps. This is a heuristic. RFB does not guarantee every interior display has arrived at that point.

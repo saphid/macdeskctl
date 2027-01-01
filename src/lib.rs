@@ -8,7 +8,7 @@ use peephole::{
     framebuffer::{Framebuffer, Rect},
     mcp::Peephole,
     screenshot::{DEFAULT_MAX_EDGE, Region, ScreenSpace},
-    session::{Idle, Session, SessionConfig},
+    session::{Idle, Session, SessionConfig, StartOptions},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -85,6 +85,19 @@ fn project(hits: &mut [ocr::Hit], area: Rect, space: &ScreenSpace) {
     }
 }
 
+pub fn first_region(name: &str, args: &Value) -> Result<Option<Region>> {
+    if !matches!(
+        name,
+        "screenshot" | "find" | "text" | "wait_text" | "wait_gone" | "wait_for_change"
+    ) {
+        return Ok(None);
+    }
+    Ok(
+        serde_json::from_value::<Option<peephole::mcp::RegionParam>>(args["region"].clone())?
+            .map(Region::from),
+    )
+}
+
 impl Mac {
     pub async fn connect(address: String, port: u16, credentials: Credentials) -> Result<Self> {
         ensure!(
@@ -102,11 +115,20 @@ impl Mac {
     }
 
     pub async fn from_profile(profile: config::Profile) -> Result<Self> {
+        Self::from_profile_region(profile, None).await
+    }
+
+    pub async fn from_profile_region(
+        profile: config::Profile,
+        region: Option<Region>,
+    ) -> Result<Self> {
         let started = tokio::time::Instant::now();
-        let session = Session::apple_profile(
+        let ssh = profile.ssh.clone();
+        let session = Session::apple_with_options(
             profile.address.clone(),
             profile.port.unwrap_or(5900),
             profile.resolve(),
+            StartOptions { region, ssh },
         )
         .await?;
         let remaining = Duration::from_secs(40).saturating_sub(started.elapsed());
@@ -157,7 +179,9 @@ impl Mac {
 
     async fn recognize(&self, action: &str, query: &str, region: Option<Region>) -> Result<Value> {
         loop {
-            self.session.ready(Duration::from_secs(40)).await?;
+            self.session
+                .ready_for(region, DEFAULT_MAX_EDGE, Duration::from_secs(40))
+                .await?;
             let bounds = self.session.framebuffer().bounds();
             let space = ScreenSpace::new(bounds.width, bounds.height, DEFAULT_MAX_EDGE);
             let area = match region {
@@ -221,7 +245,9 @@ impl Mac {
             // unchanged pixels, including updates with no visible differences.
             while self.session.framebuffer().matches(&area, original.pixels()) {
                 sleep(Duration::from_millis(150)).await;
-                self.session.ready(Duration::from_secs(40)).await?;
+                self.session
+                    .ready_for(region, DEFAULT_MAX_EDGE, Duration::from_secs(40))
+                    .await?;
             }
         }
     }
@@ -234,7 +260,13 @@ impl Mac {
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         let client = &self.client;
         if !matches!(name, "connect" | "screen_info" | "wait_text" | "wait_gone") {
-            self.frame_ready().await?;
+            if let Some(region) = first_region(name, &args)? {
+                self.session
+                    .ready_for(Some(region), DEFAULT_MAX_EDGE, Duration::from_secs(40))
+                    .await?;
+            } else {
+                self.frame_ready().await?;
+            }
         }
         if name == "scroll" && args["dx"].as_i64().unwrap_or_default() != 0 {
             bail!(

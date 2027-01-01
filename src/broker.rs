@@ -214,18 +214,23 @@ async fn request_once(
     Ok(value)
 }
 
-async fn connect(host: &str, provided: &str) -> Result<Mac> {
+async fn connect(
+    host: &str,
+    provided: &str,
+    region: Option<peephole::screenshot::Region>,
+) -> Result<Mac> {
     if provided.is_empty() {
         let p = config::profiles()?
             .remove(host)
             .context("Unknown Mac profile")?;
         if host == "local" {
+            ensure!(p.ssh.is_none(), "local cannot use SSH");
             ensure!(
                 p.address == "127.0.0.1" || p.address == "::1",
                 "local must use loopback"
             );
         }
-        return Mac::from_profile(p).await;
+        return Mac::from_profile_region(p, region).await;
     }
     let (user, password) = provided.split_once('\n').context("Missing login")?;
     let (address, port) = split_host(if host == "local" { "127.0.0.1" } else { host })?;
@@ -294,7 +299,14 @@ pub async fn worker(host: &str) -> Result<()> {
                 return Ok(json!({"content":[{"type":"text","text":"Disconnected"}]}));
             }
             if mac.is_none() {
-                mac = Some(connect(host, &secret).await?);
+                mac = Some(
+                    connect(
+                        host,
+                        &secret,
+                        macdeskctl::first_region(name, &packet["args"])?,
+                    )
+                    .await?,
+                );
                 secret.zeroize();
                 fs::write(path.with_extension("name"), host)?;
             }

@@ -241,3 +241,60 @@ async fn refused_cold_dial_does_not_consume_the_frame_timeout() {
     assert!(result.is_err());
     assert!(matches!(client.state(),State::Failed(_)));
 }
+
+#[tokio::test]
+async fn crop_first_then_two_displays_and_a_gap() {
+    use peephole::screenshot::{DEFAULT_MAX_EDGE, Region};
+    use support::mock::{self, Message, Screen};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        time::timeout,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let crop = Region { x: 0, y: 0, width: 8, height: 4 };
+    let client = Session::spawn_region(
+        SessionConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            credentials: Credentials::default(),
+            view_only: true,
+            idle: PAUSING,
+        },
+        crop,
+    );
+    let (meta, mut stream) = tokio::join!(client.metadata(WAIT), async {
+        let (mut stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        mock::accept(&mut stream, b"RFB 003.889\n", WIDTH, HEIGHT).await.unwrap();
+        stream
+    });
+    meta.unwrap();
+    let screen = Screen {
+        width: WIDTH,
+        height: HEIGHT,
+        rgb: vec![91; usize::from(WIDTH) * usize::from(HEIGHT) * 3],
+    };
+    for expected in [Rect::new(0, 0, 8, 4), FULL] {
+        loop {
+            let kind = timeout(WAIT, stream.read_u8()).await.unwrap().unwrap();
+            if let Message::Update { incremental, area } = mock::read_message(&mut stream, kind).await.unwrap() {
+                assert!(!incremental);
+                assert_eq!(area, expected);
+                break;
+            }
+        }
+        if expected != FULL {
+            stream.write_all(&screen.update(Rect::new(0, 0, 4, 4))).await.unwrap();
+            assert!(timeout(Duration::from_millis(50), client.ready_for(Some(crop), DEFAULT_MAX_EDGE, WAIT)).await.is_err());
+            stream.write_all(&screen.update(Rect::new(4, 0, 4, 4))).await.unwrap();
+            client.ready_for(Some(crop), DEFAULT_MAX_EDGE, WAIT).await.unwrap();
+        }
+    }
+    stream.write_all(&screen.update(Rect::new(10, 24, 54, 24))).await.unwrap();
+    assert!(timeout(Duration::from_millis(80), client.ready(WAIT)).await.is_err());
+    stream.write_all(&screen.update(Rect::new(0, 0, 60, 24))).await.unwrap();
+    client.ready(WAIT).await.unwrap();
+    assert_eq!(pixel(&client, MARK), [91; 3]);
+    let gap = Region { x: 0, y: 30, ..crop };
+    assert!(client.ready_for(Some(gap), DEFAULT_MAX_EDGE, Duration::from_millis(50)).await.is_err());
+}

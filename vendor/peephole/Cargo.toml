@@ -39,7 +39,7 @@ serde = { version = "1", features = ["derive"] }
 # TCP keepalive, so a peer that vanished (a Mac gone to sleep) is noticed instead of looking
 # connected forever. Already in the tree through tokio.
 socket2 = "0.6"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time"] }
 tracing = "0.1"
 zeroize = "1"
 

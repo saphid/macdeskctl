@@ -1,6 +1,8 @@
 //! The local copy of the remote screen. Pixels are tightly packed RGB8 rows, the layout the resizer
 //! and the PNG encoder take directly, so a screenshot never converts pixel formats.
 
+pub(crate) mod coverage;
+
 use anyhow::ensure;
 
 use crate::base::Void;

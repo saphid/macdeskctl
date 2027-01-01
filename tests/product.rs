@@ -146,3 +146,15 @@ fn cold_text_wait_budget_includes_provider_startup() {
     assert!(message.contains("Text condition timed out"), "{message}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn ssh_rejects_unsafe_routes_before_provider_lookup() {
+    for (address, ssh) in [("127.0.0.1", "-Fbad"), ("studio.local", "studio")] {
+        let profile = serde_json::from_value(serde_json::json!({
+            "address": address, "ssh": ssh, "credential": "invalid"
+        }))
+        .unwrap();
+        let err = macdeskctl::Mac::from_profile(profile).await.err().unwrap();
+        assert!(err.to_string().contains("SSH"), "{err}");
+    }
+}

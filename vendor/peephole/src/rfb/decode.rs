@@ -237,6 +237,14 @@ impl MessageReader {
     /// When a rectangle falls outside `fb` or ZRLE tile data is malformed. Rectangles before the
     /// bad one stay painted; the session drops the connection anyway.
     pub fn apply(&self, fb: &mut Framebuffer) -> Res<Applied> {
+        self.apply_inner(fb, None)
+    }
+
+    pub(crate) fn apply_tracked(&self, fb: &mut Framebuffer, coverage: &mut crate::framebuffer::coverage::Coverage) -> Res<Applied> {
+        self.apply_inner(fb, Some(coverage))
+    }
+
+    fn apply_inner(&self, fb: &mut Framebuffer, mut coverage: Option<&mut crate::framebuffer::coverage::Coverage>) -> Res<Applied> {
         let mut applied = Applied::default();
         for op in &self.ops {
             match *op {
@@ -246,14 +254,26 @@ impl MessageReader {
                     for (row, pixels) in (rect.y..rect.y + rect.height).zip(self.arena[start..].chunks_exact(row_len)) {
                         fb.span_mut(rect.x, row, rect.width).copy_from_slice(pixels);
                     }
+                    if let Some(c) = &mut coverage {
+                        c.paint(rect);
+                    }
                     applied.damage.push(rect);
                 }
                 Op::Zrle { rect, start, end } => {
                     apply_zrle(fb, rect, &self.arena[start..end])?;
+                    if let Some(c) = &mut coverage {
+                        c.paint(rect);
+                    }
                     applied.damage.push(rect);
                 }
                 Op::Copy { rect, src_x, src_y } => {
+                    if let Some(c) = &coverage {
+                        ensure!(c.contains(Rect::new(src_x, src_y, rect.width, rect.height)), "copy from unpainted pixels");
+                    }
                     fb.copy_rect(src_x, src_y, &rect)?;
+                    if let Some(c) = &mut coverage {
+                        c.paint(rect);
+                    }
                     applied.damage.push(rect);
                 }
                 Op::Resize { width, height } => {
@@ -261,6 +281,9 @@ impl MessageReader {
                         continue;
                     }
                     *fb = Framebuffer::new(width, height);
+                    if let Some(c) = &mut coverage {
+                        c.reset(fb.bounds());
+                    }
                     // Damage on the old surface cannot satisfy a refresh of the new one.
                     applied.damage.clear();
                     applied.resized = true;

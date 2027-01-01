@@ -10,6 +10,18 @@
 //! with backoff, except after an authentication failure: retrying a wrong password could lock the
 //! account.
 
+mod transport;
+use crate::framebuffer::coverage::Coverage;
+use crate::screenshot::{DEFAULT_MAX_EDGE, Region, ScreenSpace};
+use transport::Wire;
+
+/// Options for the first observation and the transport used on every connection.
+#[derive(Default)]
+pub struct StartOptions {
+    pub region: Option<Region>,
+    pub ssh: Option<String>,
+}
+
 use std::{
     convert::Infallible,
     fmt,
@@ -24,10 +36,7 @@ use std::{
 use anyhow::{Context as _, anyhow, bail, ensure};
 use tokio::{
     io::{AsyncWriteExt as _, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    net::TcpStream,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout, timeout_at},
@@ -35,9 +44,9 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::base::{Res, Void};
-use crate::rfb::handshake::{self as setup, Login, Negotiated};
 use crate::credentials::Credentials;
 use crate::framebuffer::{Framebuffer, Rect};
+use crate::rfb::handshake::{self as setup, Login, Negotiated};
 use crate::rfb::{
     AuthError, ClientMessage, MessageReader, PixelFormat, ServerMessage, Version, handshake,
     proto::{encoding, security},
@@ -148,6 +157,7 @@ enum Outgoing {
 struct Refresh {
     area: Rect,
     done: oneshot::Sender<()>,
+    received: Option<Coverage>,
 }
 
 /// Queues `outgoing` for the writer.
@@ -199,7 +209,10 @@ pub struct Input {
 impl Input {
     /// Keep all events in a gesture on the same connection.
     pub(crate) fn gesture(&self) -> Self {
-        Self { bound: Some(self.generation.load(Ordering::Acquire)), ..self.clone() }
+        Self {
+            bound: Some(self.generation.load(Ordering::Acquire)),
+            ..self.clone()
+        }
     }
 
     /// Moves the pointer to framebuffer pixel (`x`, `y`) with `buttons` held.
@@ -231,6 +244,7 @@ impl Input {
 
 /// A handle on the background connection. Dropping it stops the connection.
 pub struct Session {
+    coverage: Arc<RwLock<Coverage>>,
     framebuffer: Arc<RwLock<Framebuffer>>,
     frames: watch::Receiver<u64>,
     state: watch::Receiver<State>,
@@ -253,7 +267,13 @@ impl Session {
     /// Starts connecting in the background.
     #[must_use]
     pub fn spawn(config: SessionConfig) -> Self {
-        Self::start(config, None)
+        Self::start(config, None, StartOptions::default())
+    }
+
+    /// Request a screen-space crop before loading the remaining desktop.
+    #[must_use]
+    pub fn spawn_region(config: SessionConfig, region: Region) -> Self {
+        Self::start(config, None, StartOptions { region: Some(region), ssh: None })
     }
 
     /// Overlap a profile lookup with the public, Apple-only greeting and type selection.
@@ -262,9 +282,21 @@ impl Session {
     /// # Errors
     /// Returns a credential provider error, or refusal of Apple account login.
     pub async fn apple_profile(host: String, port: u16, resolve: impl Future<Output = Res<Credentials>>) -> Res<Self> {
+        Self::apple_with_options(host, port, resolve, StartOptions::default()).await
+    }
+
+    /// Start an Apple session, optionally using a saved SSH alias and prioritizing a crop.
+    ///
+    /// # Errors
+    /// Returns provider, SSH and negotiation failures. SSH never falls back to direct TCP.
+    pub async fn apple_with_options(host: String, port: u16, resolve: impl Future<Output = Res<Credentials>>, options: StartOptions) -> Res<Self> {
+        if let Some(alias) = &options.ssh {
+            ensure!(transport::valid_alias(alias), "SSH needs a saved OpenSSH host alias");
+            ensure!(matches!(host.as_str(), "127.0.0.1" | "::1"), "SSH requires remote loopback");
+        }
         let prepare = async {
-            let mut tcp = dial(&host, port).await?;
-            let start = setup::negotiate(&mut tcp, Login::APPLE).await?;
+            let mut tcp = Wire::open(&host, port, options.ssh.as_deref()).await?;
+            let start = setup::negotiate(&mut tcp.io, Login::APPLE).await?;
             Ok::<_, anyhow::Error>((tcp, start))
         };
         // The provider and network attempt are cancelled together on a terminal error.
@@ -272,14 +304,26 @@ impl Session {
             match timeout(HANDSHAKE_TIMEOUT, prepare).await {
                 Ok(Ok(pair)) => Ok(Some(pair)),
                 Ok(Err(e)) if e.is::<AuthError>() => Err(e),
+                Ok(Err(e)) if options.ssh.is_some() => Err(e.context("SSH forwarding failed. Check alias, known hosts and Screen Sharing")),
+                Err(_) if options.ssh.is_some() => Err(anyhow!("SSH negotiation timed out")),
                 _ => Ok(None), // No login attempted. Let the regular connection loop handle transport errors.
             }
         })?;
         ensure!(credentials.username.is_some() && credentials.password.is_some(), "Mac account required");
-        Ok(Self::start(SessionConfig { host, port, credentials, view_only: false, idle: Idle::default() }, first))
+        Ok(Self::start(
+            SessionConfig {
+                host,
+                port,
+                credentials,
+                view_only: false,
+                idle: Idle::default(),
+            },
+            first,
+            options,
+        ))
     }
 
-    fn start(config: SessionConfig, first: Option<(TcpStream, Negotiated)>) -> Self {
+    fn start(config: SessionConfig, first: Option<(Wire, Negotiated)>, options: StartOptions) -> Self {
         let framebuffer = Arc::new(RwLock::new(Framebuffer::default()));
         let (frames_tx, frames) = watch::channel(0);
         let (state_tx, state) = watch::channel(State::Idle);
@@ -292,7 +336,10 @@ impl Session {
             tx: outgoing.clone(),
             sent: Arc::default(),
         });
+        let coverage = Arc::new(RwLock::new(Coverage::default()));
         let shared = Shared {
+            options,
+            coverage: coverage.clone(),
             generation,
             framebuffer: framebuffer.clone(),
             frames: frames_tx,
@@ -302,6 +349,7 @@ impl Session {
         };
         let task = tokio::spawn(run(config, shared, outgoing_rx, first));
         Self {
+            coverage,
             framebuffer,
             frames,
             state,
@@ -349,7 +397,9 @@ impl Session {
         let _busy = self.busy();
         let mut state = self.state.clone();
         let current = timeout(wait, state.wait_for(|s| matches!(s, State::Initialized(_) | State::Connected(_) | State::Failed(_))))
-            .await.context("timed out waiting for desktop metadata")?.context("session stopped")?;
+            .await
+            .context("timed out waiting for desktop metadata")?
+            .context("session stopped")?;
         match &*current {
             State::Initialized(desktop) | State::Connected(desktop) => Ok(desktop.clone()),
             other => bail!("not connected: {other}"),
@@ -387,6 +437,37 @@ impl Session {
         Ok(desktop)
     }
 
+    /// A regional observation can finish before unrelated monitors arrive.
+    ///
+    /// # Errors
+    /// Reject missing pixels, including unoccupied gaps between displays.
+    pub async fn ready_for(&self, region: Option<Region>, edge: u32, wait: Duration) -> Res<()> {
+        let Some(region) = region else {
+            return self.ready(wait).await.map(drop);
+        };
+        let _busy = self.busy();
+        let deadline = Instant::now() + wait;
+        let mut frames = self.frames.clone();
+        self.metadata(wait).await?;
+        loop {
+            frames.borrow_and_update();
+            let area = {
+                let fb = self.framebuffer();
+                ScreenSpace::new(fb.width(), fb.height(), edge).to_framebuffer_rect(&region)?
+            };
+            if matches!(self.state(), State::Connected(_) | State::Initialized(_)) && read(&self.coverage).contains(area) {
+                if self.activity.borrow().paused {
+                    ensure!(self.refresh(area, deadline.saturating_duration_since(Instant::now())).await?, "no fresh regional pixels");
+                }
+                return Ok(());
+            }
+            timeout_at(deadline, frames.changed())
+                .await
+                .context("requested region did not receive pixels")?
+                .context("session stopped")?;
+        }
+    }
+
     /// Makes sure `area` of the cache is no older than our last input, waiting up to `wait`.
     ///
     /// The incremental stream can lag well behind the screen: while a menu is open, macOS Screen
@@ -411,7 +492,7 @@ impl Session {
     async fn refresh(&self, area: Rect, wait: Duration) -> Res<bool> {
         let sent = self.input.as_ref().map_or(0, |input| input.sent.load(Ordering::Acquire));
         let (done, landed) = oneshot::channel();
-        queue(&self.outgoing, Outgoing::Refresh(Refresh { area, done })).await?;
+        queue(&self.outgoing, Outgoing::Refresh(Refresh { area, done, received: None })).await?;
         let landed = matches!(timeout(wait, landed).await, Ok(Ok(())));
         if landed && area == self.framebuffer().bounds() {
             self.fresh.fetch_max(sent, Ordering::AcqRel);
@@ -491,6 +572,8 @@ impl Session {
 
 /// What the background task publishes.
 struct Shared {
+    options: StartOptions,
+    coverage: Arc<RwLock<Coverage>>,
     generation: Arc<AtomicU64>,
     framebuffer: Arc<RwLock<Framebuffer>>,
     frames: watch::Sender<u64>,
@@ -501,11 +584,11 @@ struct Shared {
 }
 
 /// A poisoned lock means a reader panicked mid-paint; the pixels are still pixels, so carry on.
-fn read(lock: &RwLock<Framebuffer>) -> RwLockReadGuard<'_, Framebuffer> {
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn write(lock: &RwLock<Framebuffer>) -> RwLockWriteGuard<'_, Framebuffer> {
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -514,7 +597,7 @@ fn backoff(failures: u32) -> Duration {
     (Duration::from_millis(500) * 2u32.saturating_pow(failures.min(6))).min(MAX_BACKOFF)
 }
 
-async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver<Outgoing>, mut first: Option<(TcpStream, Negotiated)>) {
+async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver<Outgoing>, mut first: Option<(Wire, Negotiated)>) {
     let mut failures = 0;
     let mut ever_connected = false;
     loop {
@@ -528,6 +611,7 @@ async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver
             .await;
             failures = 0;
         }
+        shared.refreshes.lock().unwrap_or_else(PoisonError::into_inner).clear();
         shared.state.send_replace(State::Connecting);
         let mut connected = false;
         let error = match connection(&config, &shared, &mut outgoing, &mut connected, first.take()).await {
@@ -540,9 +624,9 @@ async fn run(config: SessionConfig, shared: Shared, mut outgoing: mpsc::Receiver
         let message = format!("{error:#}");
 
         ever_connected |= connected;
-        let refused = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::InvalidInput)
-        });
+        let refused = error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::InvalidInput));
         if error.is::<AuthError>() || (!ever_connected && refused) {
             warn!(error = %message, "giving up");
             shared.state.send_replace(State::Failed(message));
@@ -614,7 +698,7 @@ async fn dial(host: &str, port: u16) -> Res<TcpStream> {
     Ok(tcp)
 }
 
-async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc::Receiver<Outgoing>, connected: &mut bool, first: Option<(TcpStream, Negotiated)>) -> Res<()> {
+async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc::Receiver<Outgoing>, connected: &mut bool, first: Option<(Wire, Negotiated)>) -> Res<()> {
     // A new connection streams from its first frame.
     shared.activity.send_if_modified(|a| {
         a.paused = false;
@@ -623,30 +707,39 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     let (host, port) = (config.host.as_str(), config.port);
     let (mut tcp, start) = match first {
         Some((tcp, start)) => (tcp, Some(start)),
-        None => (dial(host, port).await?, None),
+        None => (Wire::open(host, port, shared.options.ssh.as_deref()).await?, None),
     };
     let done = timeout(HANDSHAKE_TIMEOUT, async {
         match start {
-            Some(start) => setup::finish(&mut tcp, start, &config.credentials).await,
-            None => handshake(&mut tcp, &config.credentials).await,
+            Some(start) => setup::finish(&mut tcp.io, start, &config.credentials).await,
+            None => handshake(&mut tcp.io, &config.credentials).await,
         }
-    }).await.map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
+    })
+    .await
+    .map_err(|_| anyhow!("timed out in the RFB handshake with {host}:{port}"))??;
     let (width, height) = (done.init.width, done.init.height);
     info!(name = %done.init.name, width, height, version = %done.version, security = %security::name(done.security), "connected");
     {
         let mut fb = write(&shared.framebuffer);
         shared.generation.fetch_add(1, Ordering::AcqRel);
         *fb = Framebuffer::new(width, height);
+        write(&shared.coverage).reset(fb.bounds());
     }
 
-    let (rd, mut wr) = tcp.into_split();
+    let full = Rect::new(0, 0, width, height);
+    let initial = shared
+        .options
+        .region
+        .and_then(|r| ScreenSpace::new(width, height, DEFAULT_MAX_EDGE).to_framebuffer_rect(&r).ok())
+        .filter(|area| area.area() > 0 && *area != full);
+    let (rd, mut wr) = tokio::io::split(tcp.io);
     let mut out = Vec::with_capacity(64);
     for message in [
         ClientMessage::SetPixelFormat(PixelFormat::RGBX),
         ClientMessage::SetEncodings(encoding::PREFERRED),
         ClientMessage::UpdateRequest {
             incremental: false,
-            area: Rect::new(0, 0, width, height),
+            area: initial.unwrap_or(full),
         },
     ] {
         message.encode(&mut out);
@@ -663,7 +756,7 @@ async fn connection(config: &SessionConfig, shared: &Shared, outgoing: &mut mpsc
     let (updated_tx, updated_rx) = mpsc::unbounded_channel();
     let mut rd = BufReader::with_capacity(READ_BUFFER, rd);
     tokio::select! {
-        result = read_loop(&mut rd, shared, desktop, &updated_tx, connected) => result.map(|never| match never {}),
+        result = read_loop(&mut rd, shared, desktop, &updated_tx, connected, initial) => result.map(|never| match never {}),
         result = write_loop(&mut wr, shared, outgoing, updated_rx, config.idle.pause) => result.map(|never| match never {}),
         () = until_idle(&shared.activity, config.idle.disconnect) => {
             // Before the socket closes, so no tool takes this connection for a live one.
@@ -680,7 +773,14 @@ struct Updated {
     height: u16,
 }
 
-async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: Desktop, updated: &mpsc::UnboundedSender<Updated>, connected: &mut bool) -> Res<Infallible> {
+async fn read_loop(
+    rd: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
+    shared: &Shared,
+    desktop: Desktop,
+    updated: &mpsc::UnboundedSender<Updated>,
+    connected: &mut bool,
+    mut initial: Option<Rect>,
+) -> Res<Infallible> {
     let mut reader = MessageReader::new();
     loop {
         let size = {
@@ -692,8 +792,10 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
         }
         let (applied, width, height) = {
             let mut fb = write(&shared.framebuffer);
-            let applied = reader.apply(&mut fb)?;
+            let mut coverage = write(&shared.coverage);
+            let applied = reader.apply_tracked(&mut fb, &mut coverage)?;
             if applied.resized {
+                initial = None;
                 *connected = false;
                 shared.state.send_replace(State::Initialized(desktop.clone()));
             }
@@ -706,22 +808,55 @@ async fn read_loop(rd: &mut BufReader<OwnedReadHalf>, shared: &Shared, desktop: 
         shared.frames.send_modify(|frame| *frame += 1);
         {
             let mut refreshes = shared.refreshes.lock().unwrap_or_else(PoisonError::into_inner);
-            for refresh in refreshes.extract_if(.., |r| r.done.is_closed() || r.area.is_covered_by(&applied.damage)) {
+            if applied.resized {
+                refreshes.clear();
+            }
+            let known = read(&shared.coverage);
+            for refresh in refreshes.extract_if(.., |r| {
+                if r.done.is_closed() || r.area.is_covered_by(&applied.damage) {
+                    return true;
+                }
+                if !applied.damage.iter().any(|rect| rect.intersects(&r.area)) {
+                    return false;
+                }
+                let bounds = Rect::new(0, 0, width, height);
+                let received = r.received.get_or_insert_with(|| {
+                    let mut c = Coverage::default();
+                    c.reset(bounds);
+                    c
+                });
+                for &rect in &applied.damage {
+                    received.paint(rect);
+                }
+                if r.area == bounds { received.covers_known(&known) } else { received.contains(r.area) }
+            }) {
                 // A waiter that has given up is fine.
                 let _ = refresh.done.send(());
             }
         }
-        // The first request is always non-incremental for the entire desktop.
-        // A complete RFB update may omit unoccupied gaps between monitors.
-        if !*connected && !applied.damage.is_empty() {
+        // A crop can satisfy its caller while the desktop is still loading.
+        // Ask for the full screen once, then let the server finish all monitors.
+        let expand = initial.take().is_some() || applied.resized;
+        if expand {
+            write(&shared.coverage).restart_extents();
+        }
+        if !expand && !*connected && !applied.damage.is_empty() && (!desktop.apple || read(&shared.coverage).spans()) {
             *connected = true;
             shared.state.send_replace(State::Connected(desktop.clone()));
         }
-        updated.send(Updated { resized: !*connected, width, height }).map_err(|_| anyhow!("the writer stopped"))?;
+        if expand || *connected {
+            updated.send(Updated { resized: expand, width, height }).map_err(|_| anyhow!("the writer stopped"))?;
+        }
     }
 }
 
-async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mpsc::Receiver<Outgoing>, mut updated: mpsc::UnboundedReceiver<Updated>, pause: Duration) -> Res<Infallible> {
+async fn write_loop(
+    wr: &mut (impl tokio::io::AsyncWrite + Unpin),
+    shared: &Shared,
+    outgoing: &mut mpsc::Receiver<Outgoing>,
+    mut updated: mpsc::UnboundedReceiver<Updated>,
+    pause: Duration,
+) -> Res<Infallible> {
     let mut out = Vec::with_capacity(64);
     let mut request: Option<ClientMessage> = None;
     let mut next_request = Instant::now();
@@ -740,7 +875,7 @@ async fn write_loop(wr: &mut OwnedWriteHalf, shared: &Shared, outgoing: &mut mps
                     false
                 });
                 // After a resize, ask for the whole new desktop.
-                request = (!paused).then(|| ClientMessage::UpdateRequest {
+                request = (done.resized || !paused).then(|| ClientMessage::UpdateRequest {
                     incremental: !done.resized,
                     area: Rect::new(0, 0, done.width, done.height),
                 });

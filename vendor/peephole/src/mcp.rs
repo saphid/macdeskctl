@@ -248,11 +248,15 @@ impl Peephole {
 
 impl Peephole {
     /// Public schemas for Macdeskctl's transport-neutral adapters.
+    #[must_use]
     pub fn tools() -> Vec<rmcp::model::Tool> {
         Self::tool_router().list_all()
     }
 
     /// An explicit button-state transition in the same coordinate space as screenshot.
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn pointer_state(&self, point: Point, mask: u8) -> Void {
         ensure!(mask < 8, "invalid mouse button mask");
         let (input, [(x, y)]) = self.targets([point]).await?;
@@ -260,6 +264,9 @@ impl Peephole {
     }
 
     /// Send one key edge without expanding it into a key combination.
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn key_state(&self, name: &str, down: bool) -> Void {
         let strokes = Combo::parse(name)?.strokes();
         ensure!(strokes.len() == 2, "expected a single key");
@@ -284,8 +291,11 @@ impl Peephole {
         Ok((input.gesture(), mapped))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for missing pixels, invalid geometry or a failed capture.
     pub async fn screenshot_impl(&self, params: ScreenshotParams) -> Res<CallToolResult> {
-        self.session.ready(READY_WAIT).await?;
+        self.session.ready_for(params.region.map(Region::from), self.max_edge, READY_WAIT).await?;
         let max_edge = params.max_edge.unwrap_or(self.max_edge);
         ensure!(MAX_EDGE_RANGE.contains(&max_edge), "max_edge must be between {} and {}", MAX_EDGE_RANGE.start(), MAX_EDGE_RANGE.end());
         let region = params.region.map(Region::from);
@@ -333,8 +343,11 @@ impl Peephole {
         done(lines.join("\n"))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error if the requested area is unavailable or the session stops.
     pub async fn wait_impl(&self, params: WaitParams) -> Res<CallToolResult> {
-        self.session.ready(READY_WAIT).await?;
+        self.session.ready_for(params.region.map(Region::from), self.max_edge, READY_WAIT).await?;
         let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
         let area = {
             let fb = self.session.framebuffer();
@@ -353,6 +366,9 @@ impl Peephole {
         }))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn click_impl(&self, params: ClickParams) -> Res<CallToolResult> {
         let count = params.count.unwrap_or(1);
         ensure!((1..=3).contains(&count), "count must be 1, 2 or 3");
@@ -370,12 +386,18 @@ impl Peephole {
         Ok(done(format!("clicked {button:?} x{count} at ({}, {})", params.x, params.y).to_lowercase()))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn move_impl(&self, params: Point) -> Res<CallToolResult> {
         let (input, [(x, y)]) = self.targets([params]).await?;
         input.pointer(x, y, 0).await?;
         Ok(done(format!("moved to ({}, {})", params.x, params.y)))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn drag_impl(&self, params: DragParams) -> Res<CallToolResult> {
         let mask = params.button.unwrap_or_default().mask();
         let (input, [from, to]) = self.targets([params.from, params.to]).await?;
@@ -390,6 +412,9 @@ impl Peephole {
         Ok(done(format!("dragged from ({}, {}) to ({}, {})", params.from.x, params.from.y, params.to.x, params.to.y)))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn scroll_impl(&self, params: ScrollParams) -> Res<CallToolResult> {
         ensure!(params.dx != 0 || params.dy != 0, "nothing to scroll: set dx or dy");
         ensure!(
@@ -410,6 +435,9 @@ impl Peephole {
         Ok(done(format!("scrolled dx={} dy={} at ({}, {})", params.dx, params.dy, params.x, params.y)))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn type_impl(&self, params: TypeTextParams) -> Res<CallToolResult> {
         let chars = params.text.chars().count();
         ensure!(chars <= MAX_TEXT, "type at most {MAX_TEXT} characters at a time");
@@ -423,6 +451,9 @@ impl Peephole {
         Ok(done(format!("typed {chars} characters")))
     }
 
+    ///
+    /// # Errors
+    /// Returns an error for invalid input or a failed connection.
     pub async fn key_impl(&self, params: KeyParams) -> Res<CallToolResult> {
         let combo = Combo::parse(&params.combo)?;
         let (input, []) = self.targets([]).await?;
@@ -479,7 +510,6 @@ fn describe(shot: &Shot, space: &ScreenSpace, (fb_width, fb_height): (u16, u16))
 // the input tools that `--view-only` removed; route through our own copy instead.
 #[tool_handler(router = self.tool_router)]
 // The macro generates trait methods that are `async` without awaiting.
-#[allow(clippy::unused_async_trait_impl)]
 impl ServerHandler for Peephole {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
